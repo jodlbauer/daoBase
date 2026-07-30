@@ -22,7 +22,11 @@ import daoLog
 
 logFile = "/tmp/daolog.txt"
 if sys.platform == "linux" or sys.platform == "linux2":
-    daoLib = ctypes.CDLL('libdao.so')
+    daoroot = os.getenv('DAOROOT')
+    if daoroot is not None:
+        daoLib = ctypes.CDLL(os.path.expanduser(os.path.expandvars(daoroot)) + '/lib/libdao.so')
+    else:
+        daoLib = ctypes.CDLL('libdao.so')
 elif sys.platform == "darwin":
     daoroot = os.getenv('DAOROOT')
     daoLib = ctypes.CDLL(daoroot +'/lib/libdao.dylib')

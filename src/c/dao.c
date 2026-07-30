@@ -19,6 +19,35 @@
 #include <stdint.h>
 #include <time.h>
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+    // x86 / x64 Architecture (Intel / AMD)
+    #if defined(_MSC_VER)
+        // For Microsoft Visual Studio (MSVC) compiler
+        #include <intrin.h>
+        #define CPU_RELAX() __nop()
+    #else
+        // For GCC and Clang (Linux / macOS)
+        #define CPU_RELAX() __asm__ __volatile__("pause")
+    #endif
+
+#elif defined(__arm__) || defined(__aarch64__) || defined(_M_ARM) || defined(_M_ARM64)
+    // ARM / ARM64 Architecture (Apple Silicon, Raspberry Pi, Embedded)
+    #if defined(_MSC_VER)
+        // For MSVC compiler on ARM targets
+        #include <intrin.h>
+        #define CPU_RELAX() __yield()
+    #else
+        // For GCC and Clang (Linux / macOS / iOS)
+        #define CPU_RELAX() __asm__ __volatile__("yield")
+    #endif
+
+#else
+    // Fallback for unknown architectures (compiler memory barrier only)
+    // Prevents loop optimizations without relying on external headers
+    #define CPU_RELAX() __asm__ __volatile__("" : : : "memory")
+#endif
+
+
 #ifdef _WIN32
 #include <windows.h>
 #include <aclapi.h>
@@ -88,9 +117,9 @@ static int clock_gettime(int clk_id, struct timespec *t)
 static int current_log_level = DEFAULT_LOG_LEVEL;
 
 /**
- * @brief Return a time stamp string with microsecond precision 
- * 
- * @return char* 
+ * @brief Return a time stamp string with microsecond precision
+ *
+ * @return char*
  */
 char * daoBaseGetTimeStamp()
 {
@@ -105,10 +134,10 @@ char * daoBaseGetTimeStamp()
 }
 
 /**
- * @brief 
- * 
- * @param ip 
- * @return unsigned 
+ * @brief
+ *
+ * @param ip
+ * @return unsigned
  */
 unsigned daoBaseIp2Int (const char * ip)
 {
@@ -157,9 +186,9 @@ unsigned daoBaseIp2Int (const char * ip)
  * If the log level is higher than the current log level, the message
  * is not logged.
  */
-void daoLog(int log_level, const char *format, ...) 
+void daoLog(int log_level, const char *format, ...)
 {
-    if (log_level > current_log_level) 
+    if (log_level > current_log_level)
     {
         return;
     }
@@ -205,7 +234,7 @@ void daoLog(int log_level, const char *format, ...)
 /*
  * Log an error message with the specified format string.
  */
-void daoLogError(const char *format, ...) 
+void daoLogError(const char *format, ...)
 {
     va_list args;
     va_start(args, format);
@@ -216,7 +245,7 @@ void daoLogError(const char *format, ...)
 /*
  * Log a print message with the specified format string.
  */
-void daoLogPrint(const char *format, ...) 
+void daoLogPrint(const char *format, ...)
 {
     va_list args;
     va_start(args, format);
@@ -227,7 +256,7 @@ void daoLogPrint(const char *format, ...)
 /*
  * Log a warning message with the specified format string.
  */
-void daoLogWarning(const char *format, ...) 
+void daoLogWarning(const char *format, ...)
 {
     va_list args;
     va_start(args, format);
@@ -238,7 +267,7 @@ void daoLogWarning(const char *format, ...)
 /*
  * Log an info message with the specified format string.
  */
-void daoLogInfo(const char *format, ...) 
+void daoLogInfo(const char *format, ...)
 {
     va_list args;
     va_start(args, format);
@@ -249,7 +278,7 @@ void daoLogInfo(const char *format, ...)
 /*
  * Log a debug message with the specified format string.
  */
-void daoLogDebug(const char *format, ...) 
+void daoLogDebug(const char *format, ...)
 {
     va_list args;
     va_start(args, format);
@@ -260,7 +289,7 @@ void daoLogDebug(const char *format, ...)
 /*
  * Log a trace message with the specified format string.
  */
-void daoLogTrace(const char *format, ...) 
+void daoLogTrace(const char *format, ...)
 {
     va_list args;
     va_start(args, format);
@@ -272,7 +301,7 @@ void daoLogTrace(const char *format, ...)
 /*
  * Set the current log level.
  */
-void daoLogSetLevel(int log_level) 
+void daoLogSetLevel(int log_level)
 {
     current_log_level = log_level;
 }
@@ -280,7 +309,7 @@ void daoLogSetLevel(int log_level)
 /*
  * Set the current log level.
  */
-void daoSetLogLevel(int logLevel) 
+void daoSetLogLevel(int logLevel)
 {
     daoLogLevel = logLevel;
 }
@@ -288,7 +317,7 @@ void daoSetLogLevel(int logLevel)
 /*
  * Get the current log level.
  */
-int daoGetLogLevel() 
+int daoGetLogLevel()
 {
     return daoLogLevel;
 }
@@ -324,23 +353,23 @@ SECURITY_ATTRIBUTES* daoCreateWindowsSecurityAttrs(int mode, PACL *dacl)
 	DWORD size = 0;
 	HANDLE token = NULL;
 	TOKEN_INFORMATION_CLASS tokenClass = TokenUser;
-	
+
 	int success = 0;
-	
+
 	do {
 		// First, get the SID for "Everyone"
 		if (CreateWellKnownSid(WinWorldSid, NULL, &everyoneSid, &sidSize) == FALSE) {
 			daoDebug("Could not create SID for 'Everyone'.\n");
 			break;
 		}
-		
+
 		// Now get the token for the current user
 		if (!OpenProcessToken(GetCurrentProcess(), TOKEN_READ | TOKEN_QUERY, &token)) {
 			daoDebug("Could not get handle to access token.\n");
 			break;
 		} else
 			daoDebug("Got handle to access token.\n");
-		
+
 		if (!GetTokenInformation(token, tokenClass, NULL, 0, &size)) {
 			if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
 				daoDebug("Error in GetTokenInformation1. %d\n", GetLastError());
@@ -348,13 +377,13 @@ SECURITY_ATTRIBUTES* daoCreateWindowsSecurityAttrs(int mode, PACL *dacl)
 			}
 		} else
 			daoDebug("Buffer for token group is OK.\n");
-		
+
 		user = (PTOKEN_USER)malloc((size_t)size);
 		if (!user) {
 			daoDebug("Malloc error for user token\n");
 			break;
 		}
-		
+
 		if (!GetTokenInformation(token, tokenClass, user, size, &size)) {
 			daoDebug("Error in GetTokenInformation.\n");
 			break;
@@ -364,11 +393,11 @@ SECURITY_ATTRIBUTES* daoCreateWindowsSecurityAttrs(int mode, PACL *dacl)
 		DWORD sidLen = GetLengthSid(user->User.Sid);
 		currentUser = malloc((size_t)sidLen);
 		CopySid(sidLen, currentUser, user->User.Sid);
-		
+
 		// Now set up "explicit access" details
 		memset(&ea, 0, 2 * sizeof(EXPLICIT_ACCESSA));
 		ZeroMemory(&ea, 2 * sizeof(EXPLICIT_ACCESSA));
-		
+
 		ea[0].grfAccessPermissions = ACCESS_SYSTEM_SECURITY | READ_CONTROL | WRITE_DAC | GENERIC_ALL | SYNCHRONIZE;
 		ea[0].grfAccessMode = GRANT_ACCESS;
 		ea[0].grfInheritance = NO_INHERITANCE;
@@ -380,9 +409,9 @@ SECURITY_ATTRIBUTES* daoCreateWindowsSecurityAttrs(int mode, PACL *dacl)
 		ea[1].grfInheritance = NO_INHERITANCE;
 		ea[1].Trustee.TrusteeForm = TRUSTEE_IS_SID;
 		ea[1].Trustee.ptstrName = (LPTSTR)(&everyoneSid);
-		
+
 		int numAclEntries = 1;
-		
+
 		if (mode == 0644) {
 			numAclEntries = 2;
 		} else if (mode == 0600) {
@@ -391,35 +420,35 @@ SECURITY_ATTRIBUTES* daoCreateWindowsSecurityAttrs(int mode, PACL *dacl)
 			daoDebug("Unsupported mode: %o", mode);
 			break;
 		}
-		
+
 		result = SetEntriesInAcl(numAclEntries, ea, NULL, &newDacl);
 		if (ERROR_SUCCESS != result) {
 			daoDebug("Error in SetEntriesInAcl: %u", result);
 			break;
 		}
-		
+
 		sd = (PSECURITY_DESCRIPTOR*)malloc(SECURITY_DESCRIPTOR_MIN_LENGTH);
 		if (sd == NULL) {
 			daoDebug("Malloc error for security descriptor\n");
 			break;
 		}
-		
+
 		if (!InitializeSecurityDescriptor(sd, SECURITY_DESCRIPTOR_REVISION)) {
 			daoDebug("Could not initialize security descriptor\n");
 			break;
 		}
-		
+
 		if (!SetSecurityDescriptorDacl(sd, TRUE, newDacl, FALSE)) {
 			daoDebug("Error in SetSecurityDescriptorDacl\n");
 			break;
 		}
-		
+
 		sa = (SECURITY_ATTRIBUTES*)malloc(sizeof(SECURITY_ATTRIBUTES));
 		if (sa == NULL) {
 			daoDebug("Malloc error for security attributes.\n");
 			break;
 		}
-		
+
 		sa->nLength = sizeof(SECURITY_ATTRIBUTES);
 		sa->lpSecurityDescriptor = sd;
 		sa->bInheritHandle = FALSE;
@@ -428,7 +457,7 @@ SECURITY_ATTRIBUTES* daoCreateWindowsSecurityAttrs(int mode, PACL *dacl)
 
 	if (!token)
 		CloseHandle(token);
-	
+
 	if (!user)
 		free(user);
 
@@ -520,7 +549,7 @@ int_fast8_t daoShmShm2Img(const char *name, IMAGE *image)
 #ifdef _WIN32
         DWORD fileSizeHigh, fileSizeLow;
 		fileSizeLow = GetFileSize(shmFd, &fileSizeHigh);
-		
+
 		// passing 0 for size means "use file's current size"
 		shmFm = CreateFileMapping(shmFd, NULL, PAGE_READWRITE, 0, 0, NULL);
 		if (shmFm == NULL) {
@@ -529,7 +558,7 @@ int_fast8_t daoShmShm2Img(const char *name, IMAGE *image)
             rval = DAO_ERROR;
             exit(0);
 		}
-		
+
 		map = (IMAGE_METADATA*) MapViewOfFile(shmFm, FILE_MAP_ALL_ACCESS, 0, 0, 0);
 		if (map == NULL) {
 			CloseHandle(shmFd);
@@ -538,14 +567,14 @@ int_fast8_t daoShmShm2Img(const char *name, IMAGE *image)
             rval = DAO_ERROR;
             exit(0);
 		}
-		
+
 		image->memsize = (int64_t)fileSizeLow | ((int64_t)fileSizeHigh << 32);
 		image->shmfd = shmFd;
 		image->shmfm = shmFm;
 		image->md = map;
 
 #else
-		
+
         fstat(shmFd, &file_stat);
 #ifdef __APPLE__
             daoDebug("File %s size: %lld\n", shmName, file_stat.st_size);
@@ -553,7 +582,7 @@ int_fast8_t daoShmShm2Img(const char *name, IMAGE *image)
             daoDebug("File %s size: %ld\n", shmName, file_stat.st_size);
 #endif
         map = (IMAGE_METADATA*) mmap(0, file_stat.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0);
-        if (map == MAP_FAILED) 
+        if (map == MAP_FAILED)
         {
             close(shmFd);
             perror("Error mmapping the file");
@@ -739,7 +768,7 @@ int_fast8_t daoShmShm2Img(const char *name, IMAGE *image)
 			free(nameCopy);
 			return DAO_ERROR;
 		}
-		
+
 		snb = 0;
 		sOK = 1;
 		while(sOK==1)
@@ -773,17 +802,17 @@ int_fast8_t daoShmShm2Img(const char *name, IMAGE *image)
         {
             sprintf(shmSemName, "Local\\DAO_%s_sem%02ld", localName, s);
 			MultiByteToWideChar(CP_UTF8, 0, shmSemName, -1, wideShmSemName, 256);
-            if ((image->semptr[s] = CreateSemaphoreW(saShm, 0, 1, wideShmSemName)) == NULL) 
+            if ((image->semptr[s] = CreateSemaphoreW(saShm, 0, 1, wideShmSemName)) == NULL)
             {
                 daoError("could not open semaphore %s\n", shmSemName);
             }
 			daoDebug("Handle %p %d\n", image->semptr[s], snb);
         }
 		daoDebug("%d found\n", snb);
-		
+
         sprintf(shmSemName, "Local\\DAO_%s_semlog", localName);
 		MultiByteToWideChar(CP_UTF8, 0, shmSemName, -1, wideShmSemName, 256);
-        if ((image->semlog = CreateSemaphoreW(saShm, 0, 1, wideShmSemName)) == NULL) 
+        if ((image->semlog = CreateSemaphoreW(saShm, 0, 1, wideShmSemName)) == NULL)
         {
             daoWarning("could not open semaphore %s\n", shmSemName);
         }
@@ -814,14 +843,14 @@ int_fast8_t daoShmShm2Img(const char *name, IMAGE *image)
         for(s=0; s<snb; s++)
         {
             sprintf(shmSemName, "%s_sem%02ld", localName, s);
-            if ((image->semptr[s] = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED) 
+            if ((image->semptr[s] = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED)
             {
                 daoError("could not open semaphore %s\n", shmSemName);
             }
         }
 
         sprintf(shmSemName, "%s_semlog", localName);
-        if ((image->semlog = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED) 
+        if ((image->semlog = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED)
         {
             daoWarning("could not open semaphore %s\n", shmSemName);
         }
@@ -878,7 +907,7 @@ int_fast8_t daoShmInit1D(const char *name, uint32_t nbVal, IMAGE **image)
 /*
  * The image is send to the shared memory.
  */
-int_fast8_t daoShmImage2Shm(void *im, uint32_t nbVal, IMAGE *image) 
+int_fast8_t daoShmImage2Shm(void *im, uint32_t nbVal, IMAGE *image)
 {
     daoTrace("\n");
 
@@ -892,9 +921,9 @@ int_fast8_t daoShmImage2Shm(void *im, uint32_t nbVal, IMAGE *image)
     vol_md[writing_idx].write = 1;
 
     if (image->md[writing_idx].atype == _DATATYPE_UINT8)
-        memcpy(&image->array.UI8[fifo_writing_offset], (unsigned char *)im, nbVal*sizeof(unsigned char)); 
+        memcpy(&image->array.UI8[fifo_writing_offset], (unsigned char *)im, nbVal*sizeof(unsigned char));
     else if (image->md[writing_idx].atype == _DATATYPE_INT8)
-        memcpy(&image->array.SI8[fifo_writing_offset], (char *)im, nbVal*sizeof(char));       
+        memcpy(&image->array.SI8[fifo_writing_offset], (char *)im, nbVal*sizeof(char));
     else if (image->md[writing_idx].atype == _DATATYPE_UINT16)
         memcpy(&image->array.UI16[fifo_writing_offset], (unsigned short *)im, nbVal*sizeof(unsigned short));
     else if (image->md[writing_idx].atype == _DATATYPE_INT16)
@@ -924,7 +953,7 @@ int_fast8_t daoShmImage2Shm(void *im, uint32_t nbVal, IMAGE *image)
 /*
  * The image is send to the shared memory.
  */
-int_fast8_t daoShmImage2ShmQuiet(void *im, uint32_t nbVal, IMAGE *image) 
+int_fast8_t daoShmImage2ShmQuiet(void *im, uint32_t nbVal, IMAGE *image)
 {
     daoTrace("\n");
 
@@ -938,9 +967,9 @@ int_fast8_t daoShmImage2ShmQuiet(void *im, uint32_t nbVal, IMAGE *image)
     image->md[writing_idx].write = 1;
 
     if (image->md[0].atype == _DATATYPE_UINT8)
-        memcpy(&image->array.UI8[fifo_writing_offset], (unsigned char *)im, nbVal*sizeof(unsigned char)); 
+        memcpy(&image->array.UI8[fifo_writing_offset], (unsigned char *)im, nbVal*sizeof(unsigned char));
     else if (image->md[0].atype == _DATATYPE_INT8)
-        memcpy(&image->array.SI8[fifo_writing_offset], (char *)im, nbVal*sizeof(char));       
+        memcpy(&image->array.SI8[fifo_writing_offset], (char *)im, nbVal*sizeof(char));
     else if (image->md[0].atype == _DATATYPE_UINT16)
         memcpy(&image->array.UI16[fifo_writing_offset], (unsigned short *)im, nbVal*sizeof(unsigned short));
     else if (image->md[0].atype == _DATATYPE_INT16)
@@ -961,7 +990,7 @@ int_fast8_t daoShmImage2ShmQuiet(void *im, uint32_t nbVal, IMAGE *image)
         memcpy(&image->array.CF[fifo_writing_offset], (complex_float *)im, nbVal*sizeof(complex_float));
     else if (image->md[0].atype == _DATATYPE_COMPLEX_DOUBLE)
         memcpy(&image->array.CD[fifo_writing_offset], (complex_double *)im, nbVal*sizeof(complex_double));
-	
+
     image->md[writing_idx].write = 0;
 
     return DAO_SUCCESS;
@@ -972,7 +1001,7 @@ int_fast8_t daoShmImage2ShmQuiet(void *im, uint32_t nbVal, IMAGE *image)
  * No release of semaphore since it is a part write
  */
 int_fast8_t daoShmImagePart2Shm(char *im, uint32_t nbVal, IMAGE *image, uint32_t position,
-                             uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber) 
+                             uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber)
 {
     daoTrace("\n");
 
@@ -988,9 +1017,9 @@ int_fast8_t daoShmImagePart2Shm(char *im, uint32_t nbVal, IMAGE *image, uint32_t
     image->md[writing_idx].write = 1;
 
     if (image->md[0].atype == _DATATYPE_UINT8)
-        memcpy(&image->array.UI8[adjusted_position], (unsigned char *)im, nbVal*sizeof(unsigned char)); 
+        memcpy(&image->array.UI8[adjusted_position], (unsigned char *)im, nbVal*sizeof(unsigned char));
     else if (image->md[0].atype == _DATATYPE_INT8)
-        memcpy(&image->array.SI8[adjusted_position], (char *)im, nbVal*sizeof(char));       
+        memcpy(&image->array.SI8[adjusted_position], (char *)im, nbVal*sizeof(char));
     else if (image->md[0].atype == _DATATYPE_UINT16)
         memcpy(&image->array.UI16[adjusted_position], (unsigned short *)im, nbVal*sizeof(unsigned short));
     else if (image->md[0].atype == _DATATYPE_INT16)
@@ -1026,7 +1055,7 @@ int_fast8_t daoShmImagePart2Shm(char *im, uint32_t nbVal, IMAGE *image, uint32_t
  * The image has beed sent to the shared memory.
  * Release of semaphore since it is a part write
  */
-int_fast8_t daoShmImagePart2ShmFinalize(IMAGE *image) 
+int_fast8_t daoShmImagePart2ShmFinalize(IMAGE *image)
 {
     daoTrace("\n");
 
@@ -1046,17 +1075,17 @@ int_fast8_t daoShmImagePart2ShmFinalize(IMAGE *image)
     {
         daoSemLogPost(image);
     }
-	 
+
 
     return DAO_SUCCESS;
 }
 
 /**
- * @brief 
- * 
- * @param image 
- * @param NBsem 
- * @return int_fast8_t 
+ * @brief
+ *
+ * @param image
+ * @param NBsem
+ * @return int_fast8_t
  */
 int_fast8_t daoImageCreateSem(IMAGE *image, long NBsem)
 {
@@ -1084,22 +1113,22 @@ int_fast8_t daoImageCreateSem(IMAGE *image, long NBsem)
     // to get rid off warning
     char * nameCopy = (char *)malloc((strlen(image->md[0].name)+1)*sizeof(char));
     strcpy(nameCopy, image->md[0].name);
-	
+
     char *token = strtok(nameCopy, PATH_SEPARATOR);
 
     char *semFName = NULL;
-    char *localName = NULL; 
+    char *localName = NULL;
 
-    while (token != NULL) 
+    while (token != NULL)
     {
         semFName = token;
         token = strtok(NULL, PATH_SEPARATOR);
     }
     if (semFName != NULL)
     {
-        daoInfo("shm name = %s\n", semFName);   
+        daoInfo("shm name = %s\n", semFName);
         localName = strtok(semFName, ".");
-        if (localName != NULL) 
+        if (localName != NULL)
         {
             daoInfo("local name: %s\n", localName);
         }
@@ -1126,7 +1155,7 @@ int_fast8_t daoImageCreateSem(IMAGE *image, long NBsem)
 		free(nameCopy);
 		return DAO_ERROR;
 	}
-	
+
     if(image->md[0].sem != NBsem)
     {
         // Close existing semaphores ...
@@ -1180,13 +1209,13 @@ int_fast8_t daoImageCreateSem(IMAGE *image, long NBsem)
 #else
         image->semptr = (sem_t**) malloc(sizeof(sem_t**)*image->md[0].sem);
 #endif
-        
+
         for(s=0; s<NBsem; s++)
         {
 #ifdef _WIN32
             sprintf(shmSemName, "Local\\DAO_%s_sem%02ld", localName, s);
 			MultiByteToWideChar(CP_UTF8, 0, shmSemName, -1, wideShmSemName, 256);
-			
+
 			if (!(image->semptr[s] = CreateSemaphoreW(saShm, 0, 1, wideShmSemName))) {
 				DWORD last_error = GetLastError();
 				fprintf(stderr, "semaphore initialization error: %d\n", GetLastError());
@@ -1195,9 +1224,9 @@ int_fast8_t daoImageCreateSem(IMAGE *image, long NBsem)
 
 #else
             sprintf(shmSemName, "%s_sem%02ld", localName, s);
-            if ((image->semptr[s] = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED) 
+            if ((image->semptr[s] = sem_open(shmSemName, 0, 0644, 0))== SEM_FAILED)
             {
-                if ((image->semptr[s] = sem_open(shmSemName, O_CREAT, 0644, 1)) == SEM_FAILED) 
+                if ((image->semptr[s] = sem_open(shmSemName, O_CREAT, 0644, 1)) == SEM_FAILED)
                 {
                     perror("semaphore initilization\n");
                 }
@@ -1224,7 +1253,7 @@ int_fast8_t daoImageCreateSem(IMAGE *image, long NBsem)
 /*
  * Create SHM
  */
-int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis, 
+int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
                               uint32_t *size, uint8_t atype, int shared, int NBkw, uint32_t fifo_size)
 {
     daoTrace("\n");
@@ -1250,13 +1279,13 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
     int shmFd; // shared memory file descriptor
     int result;
 #endif
-	
+
     for(i=0; i<naxis; i++)
     {
         nelement*=size[i];
     }
 
-    
+
     // compute total size to be allocated
     if(shared==1)
     {
@@ -1300,9 +1329,9 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
         daoInfo("Creation Local\\DAO_%s_semlog\n", semFName);
         sprintf(shmSemName, "Local\\DAO_%s_semlog", semFName);
         image->semlog = NULL;
-		
+
 		MultiByteToWideChar(CP_UTF8, 0, shmSemName, -1, wideShmSemName, 256);
-		
+
 		PACL daclSem;
 		SECURITY_ATTRIBUTES *saSem = daoCreateWindowsSecurityAttrs(0600, &daclSem);
 		if (!saSem) {
@@ -1310,7 +1339,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
 			free(nameCopy);
 			return DAO_ERROR;
 		}
-		
+
 		if (!(image->semlog = CreateSemaphoreW(saSem, 0, 1, wideShmSemName))) {
 			DWORD last_error = GetLastError();
 			fprintf(stderr, "semaphore initialization error: %d\n", GetLastError());
@@ -1392,7 +1421,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
 #ifdef _WIN32
         sprintf(shmName, "%s", name);
 		MultiByteToWideChar(CP_UTF8, 0, shmName, -1, wideShmName, 256);
-		
+
 		PACL daclFile;
 		SECURITY_ATTRIBUTES *saFile = daoCreateWindowsSecurityAttrs(0600, &daclFile);
 		if (!saFile) {
@@ -1417,7 +1446,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
 			daoError("Error opening file (%s) for writing, error %d\n", shmName, error_num);
 			exit(0);
 		}
-		
+
 		// Create file mapping handle. Specifying the full sharedsize here
 		// will extend the file if it is smaller than required (e.g. first
 		// run, or size changed).
@@ -1428,11 +1457,11 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
 			daoError("Error creating file mapping (%s)\n", shmName);
 			exit(0);
 		}
-		
+
 		image->shmfd = shmFd;
 		image->shmfm = shmFm;
 		image->memsize = sharedsize;
-		
+
 		// Now map file into memory - "map" will be our pointer
 		map = (IMAGE_METADATA*) MapViewOfFile(shmFm, FILE_MAP_ALL_ACCESS, 0, 0, sharedsize);
 		if (map == NULL) {
@@ -1450,7 +1479,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
         sprintf(shmName, "%s", name);
         shmFd = open(shmName, O_RDWR | O_CREAT | O_TRUNC, (mode_t)0600);
 
-        if (shmFd == -1) 
+        if (shmFd == -1)
         {
             daoError("Error opening file (%s) for writing\n", shmName);
             exit(0);
@@ -1461,7 +1490,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
         image->memsize = sharedsize;
 
         result = lseek(shmFd, sharedsize-1, SEEK_SET);
-        if (result == -1) 
+        if (result == -1)
         {
             close(shmFd);
             daoError("Error calling lseek() to 'stretch' the file\n");
@@ -1469,7 +1498,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
         }
 
         result = write(shmFd, "", 1);
-        if (result != 1) 
+        if (result != 1)
         {
             close(shmFd);
             perror("Error writing last byte of the file");
@@ -1477,14 +1506,14 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
         }
 
         map = (IMAGE_METADATA*) mmap(0, sharedsize, PROT_READ | PROT_WRITE, MAP_SHARED, shmFd, 0);
-        if (map == MAP_FAILED) 
+        if (map == MAP_FAILED)
         {
             close(shmFd);
             perror("Error mmapping the file");
             exit(0);
         }
 #endif
-	
+
         image->md = (IMAGE_METADATA*) map;
         image->md[0].fifo_size = fifo_size;
 
@@ -1707,7 +1736,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
             exit(0);
         }
     }
-    
+
 
 
     if(atype == _DATATYPE_INT32)
@@ -1744,9 +1773,9 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
             exit(0);
         }
     }
-    
-    
-    
+
+
+
     if(atype == _DATATYPE_UINT64)
     {
         if(shared==1)
@@ -1781,7 +1810,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
             exit(0);
         }
     }
-    
+
     if(atype == _DATATYPE_INT64)
     {
         if(shared==1)
@@ -1818,7 +1847,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
     }
 
 
-    if(atype == _DATATYPE_FLOAT)	
+    if(atype == _DATATYPE_FLOAT)
     {
         if(shared==1)
         {
@@ -1852,7 +1881,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
             exit(0);
         }
     }
-    
+
     if(atype == _DATATYPE_DOUBLE)
     {
         if(shared==1)
@@ -1868,7 +1897,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
         {
             image->array.D = (double*) calloc ((size_t) nelement * (size_t) fifo_size, sizeof(double));
         }
-  
+
         if(image->array.D == NULL)
         {
             daoError("memory allocation failed\n");
@@ -1887,14 +1916,14 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
             exit(0);
         }
     }
-    
+
     if(atype == _DATATYPE_COMPLEX_FLOAT)
     {
         if(shared==1)
         {
 			mapv = (char*) map;
 			mapv += sizeof(IMAGE_METADATA) * fifo_size;
-			image->array.CF = (complex_float*) (mapv);			
+			image->array.CF = (complex_float*) (mapv);
             memset(image->array.CF, '\0', nelement*sizeof(complex_float) * fifo_size);
             mapv += sizeof(complex_float)*nelement * fifo_size;
             image->kw = (IMAGE_KEYWORD*) (mapv);
@@ -1922,14 +1951,14 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
             exit(0);
         }
     }
-    
+
     if(atype == _DATATYPE_COMPLEX_DOUBLE)
     {
         if(shared==1)
         {
 			mapv = (char*) map;
 			mapv += sizeof(IMAGE_METADATA) * fifo_size;
-			image->array.CD = (complex_double*) (mapv);			
+			image->array.CD = (complex_double*) (mapv);
             memset(image->array.CD, '\0', nelement*sizeof(complex_double) * fifo_size);
             mapv += sizeof(complex_double)*nelement * fifo_size;
             image->kw = (IMAGE_KEYWORD*) (mapv);
@@ -1979,7 +2008,7 @@ int_fast8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis,
 #ifdef __APPLE__
         for (int i = 0; i < image->md[0].sem; i++)
         {
-            while (sem_trywait(image->semptr[i]) == 0) 
+            while (sem_trywait(image->semptr[i]) == 0)
             {
                 // Draining kernel-level semaphore
             }
@@ -2044,14 +2073,14 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
         uint32_t last_written = reading_md[0].fifo_last_written;
         fifo_reading_offset[k] = imageCube[k]->md[0].nelement * (uint64_t)last_written;
     }
-    
+
     // check type and use proper array
     if (image->md[0].atype == _DATATYPE_UINT8)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.UI8[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.UI8[fifo_writing_offset + pp]
                     += imageCube[k][0].array.UI8[fifo_reading_offset[k] + pp];
@@ -2061,9 +2090,9 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_INT8)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.SI8[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.SI8[fifo_writing_offset + pp]
                     += imageCube[k][0].array.SI8[fifo_reading_offset[k] + pp];
@@ -2073,9 +2102,9 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_UINT16)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.UI16[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.UI16[fifo_writing_offset + pp]
                     += imageCube[k][0].array.UI16[fifo_reading_offset[k] + pp];
@@ -2085,9 +2114,9 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_INT16)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.SI16[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.SI16[fifo_writing_offset + pp]
                     += imageCube[k][0].array.SI16[fifo_reading_offset[k] + pp];
@@ -2097,9 +2126,9 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_UINT32)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.UI32[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.UI32[fifo_writing_offset + pp]
                     += imageCube[k][0].array.UI32[fifo_reading_offset[k] + pp];
@@ -2109,9 +2138,9 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_INT32)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.SI32[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.SI32[fifo_writing_offset + pp]
                     += imageCube[k][0].array.SI32[fifo_reading_offset[k] + pp];
@@ -2121,9 +2150,9 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_UINT64)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.UI64[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.UI64[fifo_writing_offset + pp]
                     += imageCube[k][0].array.UI64[fifo_reading_offset[k] + pp];
@@ -2133,9 +2162,9 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_INT64)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.SI64[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.SI64[fifo_writing_offset + pp]
                     += imageCube[k][0].array.SI64[fifo_reading_offset[k] + pp];
@@ -2145,9 +2174,9 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_FLOAT)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.F[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.F[fifo_writing_offset + pp]
                     += imageCube[k][0].array.F[fifo_reading_offset[k] + pp];
@@ -2157,9 +2186,9 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_DOUBLE)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.D[fifo_writing_offset + pp] = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.D[fifo_writing_offset + pp]
                     += imageCube[k][0].array.D[fifo_reading_offset[k] + pp];
@@ -2169,10 +2198,10 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
     else if (image->md[0].atype == _DATATYPE_COMPLEX_FLOAT)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.CF[fifo_writing_offset + pp].re = 0;
             image[0].array.CF[fifo_writing_offset + pp].im = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.CF[fifo_writing_offset + pp].re
                     += imageCube[k][0].array.CF[fifo_reading_offset[k] + pp].re;
@@ -2184,10 +2213,10 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
         else if (image->md[0].atype == _DATATYPE_COMPLEX_DOUBLE)
     {
         for (pp=0; pp<nbVal; pp++)
-        {   
+        {
             image[0].array.CD[fifo_writing_offset + pp].re = 0;
             image[0].array.CD[fifo_writing_offset + pp].im = 0;
-            for(k=0;k<nbChannel;k++) 
+            for(k=0;k<nbChannel;k++)
             {
                 image[0].array.CD[fifo_writing_offset + pp].re
                     += imageCube[k][0].array.CD[fifo_reading_offset[k] + pp].re;
@@ -2196,14 +2225,14 @@ int_fast8_t daoShmCombineShm2Shm(IMAGE **imageCube, IMAGE *image, int nbChannel,
             }
         }
     }
-	
+
     daoShmImagePart2ShmFinalize(image);
 
     return DAO_SUCCESS;
 }
 
 /* Function for compatibility - creates 1-deep DAO SHM */
-int_fast8_t daoShmImageCreate(IMAGE *image, const char *name, long naxis, 
+int_fast8_t daoShmImageCreate(IMAGE *image, const char *name, long naxis,
                               uint32_t *size, uint8_t atype, int shared, int NBkw)
 {
     return daoShmImageCreate_FIFO(image, name, naxis, size, atype, shared, NBkw, 1);
@@ -2211,9 +2240,9 @@ int_fast8_t daoShmImageCreate(IMAGE *image, const char *name, long naxis,
 
 /**
  * @brief Wait for new data in SHM
- * 
- * @param image 
- * @return uint_fast64_t 
+ *
+ * @param image
+ * @return uint_fast64_t
  */
 int_fast8_t daoShmWaitForSemaphore(IMAGE *image, int32_t semNb)
 {
@@ -2276,7 +2305,7 @@ int_fast8_t daoShmWaitForSemaphore(IMAGE *image, int32_t semNb)
         return DAO_ERROR;
     }
 #elif defined(__APPLE__)
-    if (sem_wait(image->semptr[semNb]) == 0) 
+    if (sem_wait(image->semptr[semNb]) == 0)
     {
         // Safely decrement the counter, but only if > 0
         unsigned int val = atomic_load(&image->md[0].semCounter[semNb]);
@@ -2286,7 +2315,7 @@ int_fast8_t daoShmWaitForSemaphore(IMAGE *image, int32_t semNb)
                 break;
             // If CAS fails, val is updated, loop again
         }
-    } 
+    }
     else
     {
         daoError("sem_wait failed on sem %d: %s\n", semNb, strerror(errno));
@@ -2301,9 +2330,9 @@ int_fast8_t daoShmWaitForSemaphore(IMAGE *image, int32_t semNb)
 
 /**
  * @brief Wait for new data in SHM with time out
- * 
- * @param image 
- * @return uint_fast64_t 
+ *
+ * @param image
+ * @return uint_fast64_t
  * @timeout timespec
  */
 int_fast8_t daoShmWaitForSemaphoreTimeout(IMAGE *image, int32_t semNb, const struct timespec * timeout)
@@ -2376,9 +2405,9 @@ int_fast8_t daoShmWaitForSemaphoreTimeout(IMAGE *image, int32_t semNb, const str
 
 /**
  * @brief Wait for new data in SHM by spining on SHM counter
- * 
- * @param image 
- * @return int_fast8_t 
+ *
+ * @param image
+ * @return int_fast8_t
  */
 int_fast8_t daoShmWaitForCounter(IMAGE *image)
 {
@@ -2395,17 +2424,18 @@ int_fast8_t daoShmWaitForCounter(IMAGE *image)
         }
     #else
         uint_fast64_t counter = image->md[0].cnt0;
-        struct timespec req, rem;
-        req.tv_sec = 0;          // Seconds
-        req.tv_nsec = 0; // Nanoseconds
+        // struct timespec req, rem;
+        // req.tv_sec = 0;          // Seconds
+        // req.tv_nsec = 0; // Nanoseconds
         while (md->cnt0 <= counter)
         {
             // Spin
-            if (nanosleep(&req, &rem) < 0) 
-            {
-                printf("Nanosleep interrupted\n");
-                return DAO_ERROR;
-            }
+            CPU_RELAX();
+            // if (nanosleep(&req, &rem) < 0)
+            // {
+            //     printf("Nanosleep interrupted\n");
+            //     return DAO_ERROR;
+            // }
         }
     #endif
         return DAO_SUCCESS;
@@ -2420,17 +2450,18 @@ int_fast8_t daoShmWaitForCounter(IMAGE *image)
         }
     #else
         uint32_t fifo_position = md->fifo_last_written;
-        struct timespec req, rem;
-        req.tv_sec = 0;          // Seconds
-        req.tv_nsec = 0; // Nanoseconds
+        // struct timespec req, rem;
+        // req.tv_sec = 0;          // Seconds
+        // req.tv_nsec = 0; // Nanoseconds
         while (md->fifo_last_written == fifo_position)
         {
             // Spin
-            if (nanosleep(&req, &rem) < 0) 
-            {
-                printf("Nanosleep interrupted\n");
-                return DAO_ERROR;
-            }
+            CPU_RELAX();
+            // if (nanosleep(&req, &rem) < 0)
+            // {
+            //     printf("Nanosleep interrupted\n");
+            //     return DAO_ERROR;
+            // }
         }
     #endif
         return DAO_SUCCESS;

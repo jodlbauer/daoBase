@@ -23,10 +23,13 @@ import daoLog
 logFile = "/tmp/daolog.txt"
 if sys.platform == "linux" or sys.platform == "linux2":
     daoroot = os.getenv('DAOROOT')
+    # waf installs into lib64 on some distributions (e.g. openSUSE, RHEL), into lib on others
+    candidates = []
     if daoroot is not None:
-        daoLib = ctypes.CDLL(os.path.expanduser(os.path.expandvars(daoroot)) + '/lib/libdao.so')
-    else:
-        daoLib = ctypes.CDLL('libdao.so')
+        daoroot = os.path.expanduser(os.path.expandvars(daoroot))
+        candidates = [os.path.join(daoroot, libdir, 'libdao.so') for libdir in ('lib64', 'lib')]
+    existing = [path for path in candidates if os.path.exists(path)]
+    daoLib = ctypes.CDLL(existing[0] if existing else 'libdao.so')
 elif sys.platform == "darwin":
     daoroot = os.getenv('DAOROOT')
     daoLib = ctypes.CDLL(daoroot +'/lib/libdao.dylib')

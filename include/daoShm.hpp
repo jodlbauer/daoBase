@@ -9,11 +9,14 @@
 #ifndef DAO_SHM_HPP
 #define DAO_SHM_HPP
 
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <time.h>
+#include <type_traits>
 #include <vector>
 #include <dao.h>
+#include <optional>
 
 namespace Dao
 {
@@ -26,8 +29,11 @@ namespace Dao
         SEM0 = 0, 
         SEM1, SEM2, SEM3,
         SEM4, SEM5, SEM6,
-        SEM7, SEM8, SEM9, 
-        SEM, SPIN, NONE
+        SEM7, SEM8, SEM9,
+        SEM10, SEM11, SEM12,
+        SEM13, SEM14, SEM15,
+        SEM,        /**< a semaphore of this Shm's own, no other reader waits on (DAO_SEM_AUTO) */
+        SPIN, NONE
     };
 
     template <typename T>
@@ -44,18 +50,18 @@ namespace Dao
             if(shape.size() != 2 && shape.size() != 3)
                 throw std::runtime_error("invalid dao shape");
 
-            const auto status = daoShmImageCreate_FIFO(
+            const auto status = daoShmCreateFifo(
                 &image_,
                 name.c_str(),
-                shape.size(),
-                (uint32_t*)shape.data(),
+                static_cast<long>(shape.size()),
+                const_cast<uint32_t*>(shape.data()),
                 inferDaoType(),
                 1, // shared memory
                 0, // no keywords
                 depth
             );
-            md_ = (volatile IMAGE_METADATA *)image_.md;
-            
+            md_ = reinterpret_cast<volatile IMAGE_METADATA *>(image_.md);
+
             if(status != DAO_SUCCESS)
                 throw std::runtime_error("failed to create dao shared memory");
 
@@ -68,8 +74,8 @@ namespace Dao
          * @param name Shared memory name.
          */
         Shm(const std::string &name) {
-            const auto status = daoShmShm2Img(name.c_str(), &image_);
-            md_ = (volatile IMAGE_METADATA *)image_.md;
+            const auto status = daoShmOpen(name.c_str(), &image_);
+            md_ = reinterpret_cast<volatile IMAGE_METADATA *>(image_.md);
 
             if(status != DAO_SUCCESS)
                 throw std::runtime_error("failed to open dao shared memory");
@@ -80,15 +86,53 @@ namespace Dao
          * however the object itself will still persist afterward.
          */
         ~Shm() {
-            daoShmCloseShm(&image_);
+            daoShmClose(&image_);
         }
+
+        // one handle, closed once (a copy would close it, and free its semaphore, twice)
+        Shm(const Shm &) = delete;
+        Shm &operator=(const Shm &) = delete;
 
         /**
          * @brief Writes new frame array into the shared memory.
          * @param frame Pointer to the frame array.
          */
         void set_frame(const T *frame) {
-            daoShmImage2Shm((T*)frame, image_.md->nelement, &image_);
+            daoShmSetData(&image_, const_cast<T *>(frame), static_cast<uint32_t>(image_.md->nelement));
+        }
+
+        /**
+        * @brief Retrieve a pointer to the next writable segment of the shared memory
+        * frame array, without publishing it. The caller is responsible for writing
+        * exactly get_element_count() elements into the returned buffer, then calling
+        * finalise_frame() to publish it. Do not call this again before finalizing
+        * the previously obtained segment — it will return the same segment.
+        * @return Pointer to the next writable frame segment.
+        */
+        T* get_write_frame() {
+            volatile IMAGE_METADATA *vol_md = reinterpret_cast<volatile IMAGE_METADATA *>(image_.md);
+            const uint32_t writing_idx = (vol_md[0].fifo_last_written + 1) % vol_md[0].fifo_size;
+            vol_md[writing_idx].write = 1;
+
+            void *segment_ptr = nullptr;
+            daoShmGetDataAt(&image_, &segment_ptr, writing_idx);
+
+            return static_cast<T *>(segment_ptr);
+        }
+
+        /**
+        * @brief Publish the segment most recently obtained via get_write_frame() as
+        * the newest frame: optionally sets its frame ID (cnt2), timestamps it,
+        * advances the FIFO write position, and posts synchronization primitives
+        * (semaphores/counter) so readers pick it up.
+        * @param frameId Optional value to store in the segment's cnt2 field, readable
+        * later via get_frame_id(). Omit to leave cnt2 untouched.
+        */
+        void finalise_frame(std::optional<uint64_t> frameId = std::nullopt) {
+            if (frameId.has_value())
+                set_frame_id(frameId.value());
+
+            daoShmSetDataPartFinalize(&image_);
         }
 
         /**
@@ -103,23 +147,23 @@ namespace Dao
                 case ShmSync::NONE: {} break;
 
                 case ShmSync::SPIN: {
-                    if(daoShmWaitForCounter(&image_) != DAO_SUCCESS)
+                    if(daoShmWaitCounter(&image_) != DAO_SUCCESS)
                         return nullptr;
                 } break;
 
                 default: {
-                    const int32_t semNb = (sync == ShmSync::SEM) ? (int32_t)ShmSync::SEM0 : (int32_t)sync;
-                    if(daoShmWaitForSemaphore(&image_, semNb) != DAO_SUCCESS)
+                    const int32_t semNb = (sync == ShmSync::SEM) ? DAO_SEM_AUTO : static_cast<int32_t>(sync);
+                    if(daoShmWaitSem(&image_, semNb) != DAO_SUCCESS)
                         return nullptr;
                 } break;
             }
 
-            void *newest_data;
-            uint32_t segment_idx;
-            uint64_t segment_cnt0;
-            daoShmGetNewestSegment(&image_, &newest_data, &segment_idx, &segment_cnt0);
+            void *newest_data = nullptr;
+            uint32_t segment_idx = 0;
+            uint64_t segment_cnt0 = 0;
+            daoShmGetData(&image_, &newest_data, &segment_idx, &segment_cnt0);
 
-            return (T*)newest_data;
+            return static_cast<T *>(newest_data);
         }
 
         /**
@@ -135,27 +179,27 @@ namespace Dao
                 case ShmSync::NONE: {} break;
 
                 case ShmSync::SPIN: {
-                    if(daoShmWaitForTargetCounter(&image_, syncValue) != DAO_SUCCESS)
+                    if(daoShmWaitTargetCounter(&image_, static_cast<uint64_t>(syncValue)) != DAO_SUCCESS)
                         return nullptr;
                 } break;
 
                 default: {
                     timespec ts;
                     clock_gettime(CLOCK_REALTIME, &ts);
-                    ts.tv_sec += syncValue;
+                    ts.tv_sec += static_cast<time_t>(syncValue);
 
-                    const int32_t semNb = (sync == ShmSync::SEM) ? (int32_t)ShmSync::SEM0 : (int32_t)sync;
-                    if(daoShmWaitForSemaphoreTimeout(&image_, semNb, &ts) != DAO_SUCCESS)
+                    const int32_t semNb = (sync == ShmSync::SEM) ? DAO_SEM_AUTO : static_cast<int32_t>(sync);
+                    if(daoShmWaitSemTimeout(&image_, semNb, &ts) != DAO_SUCCESS)
                         return nullptr;
                 } break;
             }
 
-            void *newest_data;
-            uint32_t segment_idx;
-            uint64_t segment_cnt0;
-            daoShmGetNewestSegment(&image_, &newest_data, &segment_idx, &segment_cnt0);
+            void *newest_data = nullptr;
+            uint32_t segment_idx = 0;
+            uint64_t segment_cnt0 = 0;
+            daoShmGetData(&image_, &newest_data, &segment_idx, &segment_cnt0);
 
-            return (T*)newest_data;
+            return static_cast<T *>(newest_data);
         }
 
         /**
@@ -169,20 +213,20 @@ namespace Dao
         T* get_next_frame(bool wait, int_fast8_t &status) {
             // Wait for the next frame if requested
             if (wait) {
-                if (daoShmWaitForNextSegment(&image_) != DAO_SUCCESS) {
+                if (daoShmWaitData(&image_) != DAO_SUCCESS) {
                     status = DAO_ERROR;
                     return nullptr;
                 }
             }
 
             // Get the next frame
-            void *segment_ptr;
-            uint32_t segment_idx;
-            uint64_t segment_cnt0;
+            void *segment_ptr = nullptr;
+            uint32_t segment_idx = 0;
+            uint64_t segment_cnt0 = 0;
 
-            status = daoShmGetNextSegment(&image_, &segment_ptr, &segment_idx, &segment_cnt0);
+            status = daoShmGetDataNext(&image_, &segment_ptr, &segment_idx, &segment_cnt0);
 
-            return (T*)segment_ptr;
+            return static_cast<T *>(segment_ptr);
         }
 
         /**
@@ -197,19 +241,19 @@ namespace Dao
         T* get_next_frame(bool wait, int_fast8_t &status, uint64_t &segment_cnt0) {
             // Wait for the next frame if requested
             if (wait) {
-                if (daoShmWaitForNextSegment(&image_) != DAO_SUCCESS) {
+                if (daoShmWaitData(&image_) != DAO_SUCCESS) {
                     status = DAO_ERROR;
                     return nullptr;
                 }
             }
 
             // Get the next frame
-            void *segment_ptr;
-            uint32_t segment_idx;
+            void *segment_ptr = nullptr;
+            uint32_t segment_idx = 0;
 
-            status = daoShmGetNextSegment(&image_, &segment_ptr, &segment_idx, &segment_cnt0);
+            status = daoShmGetDataNext(&image_, &segment_ptr, &segment_idx, &segment_cnt0);
 
-            return (T*)segment_ptr;
+            return static_cast<T *>(segment_ptr);
         }
 
         /**
@@ -217,7 +261,7 @@ namespace Dao
          * @return Status code, either DAO_SUCCESS if not overwritten, or DAO_OVERWRITE otherwise.
          */
         int_fast8_t check_segment_overwrite() {
-            return daoShmCheckSegmentOverwrite(&image_);
+            return daoShmCheckOverwrite(&image_);
         }
 
         /**
@@ -229,11 +273,11 @@ namespace Dao
          */
         T* get_arbitrary_frame(uint32_t segment_idx) {
             // Get the next frame
-            void *segment_ptr;
+            void *segment_ptr = nullptr;
 
-            daoShmGetArbitrarySegment(&image_, &segment_ptr, segment_idx);
+            daoShmGetDataAt(&image_, &segment_ptr, segment_idx);
 
-            return (T*)segment_ptr;
+            return static_cast<T *>(segment_ptr);
         }
 
         /**
@@ -307,6 +351,29 @@ namespace Dao
         }
 
         /**
+        * @brief Set the frame ID (cnt2) of a given segment. Does not affect
+        * publication state — call finalize_frame() separately to publish.
+        * @param frameId Value to store in the segment's cnt2 field.
+        * @param fifo_idx Segment index to tag. Defaults to the next writable
+        * segment (the one returned by get_write_frame()).
+        */
+        void set_frame_id(uint64_t frameId, uint32_t fifo_idx) {
+            volatile IMAGE_METADATA *vol_md = (volatile IMAGE_METADATA *)image_.md;
+            vol_md[fifo_idx % vol_md[0].fifo_size].cnt2 = frameId;
+        }
+
+        /**
+        * @brief Set the frame ID (cnt2) of the next writable segment (the one
+        * that will be published by the next finalize_frame() call).
+        * @param frameId Value to store in cnt2.
+        */
+        void set_frame_id(uint64_t frameId) {
+            volatile IMAGE_METADATA *vol_md = (volatile IMAGE_METADATA *)image_.md;
+            const uint32_t writing_idx = (vol_md[0].fifo_last_written + 1) % vol_md[0].fifo_size;
+            set_frame_id(frameId, writing_idx);
+        }
+
+        /**
          * @brief Get current timestamp value.
          * @return Seconds since Unix epoch.
          */
@@ -340,6 +407,30 @@ namespace Dao
             volatile IMAGE_METADATA *segment_md_ = &(md_[fifo_idx % (md_->fifo_size)]);
 
             return const_cast<IMAGE_METADATA*>(segment_md_);
+        }
+
+        /* Returns the element datatype.
+         * See dao.h for possible values (_DATATYPE_XXX).
+        */
+        auto get_datatype() const {
+            return image_.md->atype;
+        }
+
+        /* Returns the FIFO depth.
+        */
+        auto get_fifo_count() const {
+            return image_.md->fifo_size;
+        }
+
+        /* Computes and returns the FIFO segment size in bytes.
+        */
+        auto get_segment_size() const {
+            // Derived from the stored memsize metadata field as its not stored directly.
+            size_t const keywordsFootprint = image_.md->NBkw * sizeof(IMAGE_KEYWORD);
+            size_t const metadataFootprint = image_.md->fifo_size * sizeof(IMAGE_METADATA);
+            size_t const segmentSize =  (image_.memsize - keywordsFootprint - metadataFootprint) / get_fifo_count();
+            
+            return segmentSize;
         }
 
         private:

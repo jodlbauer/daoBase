@@ -13,7 +13,7 @@ if platform.system() == "Darwin":
     add_c_flags += ['']
 elif platform.system() == "Linux":
 	add_ld_flags += ['-lnuma', '-pthread']
-	add_cxx_flags += ['-lrt', '-pthread']
+	add_cxx_flags += ['-lrt', '-pthread', '-std=c++17', '-O3'] + bld.env.MARCH_NATIVE
 	add_c_flags +=  ['-lrt']
 elif platform.system() == "Windows":
     # Windows
@@ -79,7 +79,7 @@ bld.program(
     features='test',
     target = 'test_comp.cpp',
     source = [ 'test_component.cpp' ],
-    includes = ['../include/', f"{bld.env.PREFIX}/include", '../build/'],
+    includes = ['../include/', '../build/', f"{bld.env.PREFIX}/include"],
     lib = [ 'gtest', 'gtest_main'],
 	cxxflags = [''] + add_cxx_flags,
     ldflags=[f'-L{bld.env.PREFIX}/lib64'] + add_ld_flags,
@@ -90,7 +90,7 @@ bld.program(
     features='test',
     target = 'test_threads',
     source = [ 'test_threads.cpp' ],
-    includes = ['../include/', f"{bld.env.PREFIX}/include", '../build/'],
+    includes = ['../include/', '../build/', f"{bld.env.PREFIX}/include"],
     lib = [ 'gtest', 'gtest_main'],
 	ldflags=[f'-L{bld.env.PREFIX}/lib64'] + add_ld_flags,
     cxxflags = [''] + add_cxx_flags,
@@ -101,7 +101,7 @@ bld.program(
     features='test',
     target = 'test_thread_block',
     source = [ 'test_thread_block.cpp' ],
-    includes = ['../include/', f"{bld.env.PREFIX}/include", '../build/'],
+    includes = ['../include/', '../build/', f"{bld.env.PREFIX}/include"],
     lib = [ 'gtest', 'gtest_main'],
 	ldflags=[f'-L{bld.env.PREFIX}/lib64'] + add_ld_flags,
     cxxflags = [''] + add_cxx_flags,
@@ -112,7 +112,7 @@ bld.program(
 	features='test',
 	target = 'test_shm',
 	source = [ 'test_shm.cpp' ],
-    includes = ['../include/', f"{bld.env.PREFIX}/include", '../build/'],
+    includes = ['../include/', '../build/', f"{bld.env.PREFIX}/include"],
     lib = [ 'gtest', 'gtest_main'],
 	ldflags=[f'-L{bld.env.PREFIX}/lib64'] + add_ld_flags,
     cxxflags = [''] + add_cxx_flags,
@@ -123,7 +123,7 @@ bld.program(
 	features ='test',
 	target   = 'test_update_thread',
 	source   = [ 'test_update_thread.cpp' ],
-    includes = ['../include/', f"{bld.env.PREFIX}/include", '../build/'],
+    includes = ['../include/', '../build/', f"{bld.env.PREFIX}/include"],
     lib = [ 'gtest', 'gtest_main'],
 	ldflags=[f'-L{bld.env.PREFIX}/lib64'] + add_ld_flags,
     cxxflags = [''] + add_cxx_flags,
@@ -134,7 +134,7 @@ bld.program(
 	features ='test',
 	target   = 'test_cpp_interface',
 	source   = [ 'test_cppInterface.cpp' ],
-    includes = ['../include/', f"{bld.env.PREFIX}/include", '../build/'],
+    includes = ['../include/', '../build/', f"{bld.env.PREFIX}/include"],
     lib = [ 'gtest', 'gtest_main'],
 	ldflags=[f'-L{bld.env.PREFIX}/lib64'] + add_ld_flags,
     cxxflags = [] + add_cxx_flags,
@@ -145,9 +145,19 @@ bld.program(
 # daoLogTest = bld.program(
 # 	source = 'daoLogTest.c',
 # 	target = 'daoLogTest',
-# 	includes = ['../include/', f"{bld.env.PREFIX}/include", '../build/'],
+# 	includes = ['../include/', '../build/', f"{bld.env.PREFIX}/include"],
 # 	linkflags = [ '-L'+os.getenv('DAOROOT')+'/lib/','-L'+os.getenv('DAOROOT')+'/lib64/'],
 # 	ldflags = ['-ldao', '-lpthread', '-lrt', '-lm', '-lncurses'],
 # 	use= 'dao',
 # 	cflags = ['-Ofast', '-Wall', '-Wextra', '-Werror', '-pipe', '-fdiagnostics-color=auto'],
 # 	)
+
+# daoThread.h (C): build/test/testThread, exit code = failures
+bld.program(
+	target   = 'testThread',
+	source   = [ 'testThread.c' ],
+	includes = ['../include/'],
+	cflags   = ['-Wall', '-Wextra', '-O2'] + (['-pthread'] if platform.system() != "Windows" else []),
+	ldflags  = ['-pthread'] if platform.system() != "Windows" else [],
+	use      = ['dao']
+	)

@@ -76,14 +76,39 @@ Synchronization Methods
 
 The system provides two synchronization methods:
 
-1. **Semaphores**: Using the `daoShmWaitForSemaphore` function
+1. **Semaphores**: Using the `daoShmWait` function
    
    .. code-block:: python
       
-      # Wait for update using semaphore 0
-      data = shared_mem.get_data(check=True, semNb=0)
+      # Wait for the next update
+      data = shared_mem.get_data(check=True)
 
-By default, the shared memory is created with 10 separate semaphores for use by separate processes.
+   .. code-block:: c
+
+      daoShmWait(&image);                      // or daoShmWaitTimeout(&image, &until)
+
+By default, the shared memory is created with 16 separate semaphores for use by separate processes:
+the writer posts all of them, and each reader waits on a semaphore of its own. dao picks it at the
+reader's first wait -- one no other reader waits on -- and keeps it for that handle until it is closed
+or its process ends, even on a crash. The first wait is for the next write.
+
+How dao knows which semaphores are taken: the reader's handle holds an OS lock for its semaphore,
+which the OS releases with the handle or the process -- a lock on one byte of the SHM file, far past
+its data (Linux: open file description lock; Windows: ``LockFileEx``), or on macOS a lock on a hidden
+file next to the SHM (``.<file>.sem<n>``). ``daoShmClaimSem`` (Python: ``shm.sem``) gives a handle's
+semaphore, ``daoShmSemInUse`` (``shm.sem_in_use(n)``) whether any reader waits on semaphore n.
+
+A reader's semaphore is freed when its handle is closed: ``daoShmClose`` in C
+(``daoShmReleaseSem`` gives it back without closing), and in the other languages when the
+object is freed -- Python (``shm`` dropped or ``close()``), C++ (``Dao::Shm``,
+``ShmIfce`` destructors), Rust (drop), Julia (garbage collection or ``dao.close``),
+MATLAB (last reference cleared or ``close()``), JavaScript (garbage collection or ``close()``). Closing twice is harmless. In IPython, an
+object shown as a result is kept by the output history: ``close()`` it.
+
+Each thread that waits needs its own handle (``daoShmOpen``). A semaphore number can still be given
+(``daoShmWaitSem(&image, 3)``, ``get_data(check=True, semNb=3)``), as before; dao warns when
+another reader already waits on it, and automatic readers leave it alone. When all semaphores are
+taken, a wait fails with an error rather than sharing one.
 
 2. **Polling on Counter**: Using the `daoShmWaitForCounter` function
    
@@ -136,6 +161,17 @@ The shared memory segment consists of:
 2. The actual data array
 3. Optional keywords (for storing additional metadata)
 4. Semaphores for synchronization
+
+The SHM file stores its full path in the metadata, so a path can be at most
+``DAO_SHM_NAME_LEN - 1`` (255) characters. Longer names are refused: ``daoShmCreate`` and
+``daoShmOpen`` return ``DAO_ERROR``, and Python raises ``OSError``.
+
+The metadata starts with a magic number and a layout version (``DAO_SHM_MAGIC``,
+``DAO_SHM_LAYOUT_VERSION`` in ``dao.h``). ``daoShmOpen`` refuses an SHM with another layout
+("created by an older dao ... recreate it") instead of misreading it. After upgrading to a dao
+with a new layout, recreate the SHMs and rebuild every program that uses dao (C, C++, the MATLAB
+mex, the Node.js addon); the Python, Julia and Rust bindings follow ``dao.h``. A program built against an **older**
+dao cannot detect a newer SHM, so rebuild everything together.
 
 Closing Shared Memory
 ---------------------
@@ -199,7 +235,7 @@ to the following shared memory interface:
    // Open an existing shared memory segment.
    Dao::Shm(const std::string &name);
 
-   // Write frame to shared memory.
+   // Write frame to shared memory (copies data and publishes in one call).
    Dao::Shm::set_frame(const T *frame);
 
    // Get the newest frame (with optional synchronization).
@@ -212,7 +248,56 @@ to the following shared memory interface:
    T* Dao::Shm::get_arbitrary_frame(uint32_t segment_idx);
    int_fast8_t Dao::Shm::check_segment_overwrite();
 
+   // In-place writing: obtain a pointer to the next writable segment,
+   // write into it directly, then publish it explicitly.
+   T* Dao::Shm::get_write_frame();
+   void Dao::Shm::set_frame_id(uint64_t frameId);
+   void Dao::Shm::finalise_frame(std::optional<uint64_t> frameId = std::nullopt);
+
 Information on the full C++ interface can be found in the Doxygen documentation.
+
+Writing In-Place
+~~~~~~~~~~~~~~~~
+
+In addition to ``set_frame()``, which copies a complete frame into shared
+memory and publishes it in one call, the C++ interface also allows a caller
+to write directly into the next writable segment without an intermediate
+buffer or copy:
+
+.. code-block:: cpp
+
+   // Get a pointer to the next unpublished segment
+   float *buf = shm.get_write_frame();
+
+   // Write directly into shared memory
+   for (size_t i = 0; i < shm.get_element_count(); i++)
+       buf[i] = compute_value(i);
+
+   // Optionally tag the segment with an application-defined frame ID
+   shm.set_frame_id(my_frame_counter);
+
+   // Publish: timestamps the segment, advances the FIFO, and posts
+   // semaphores so readers can pick it up
+   shm.finalise_frame();
+
+   // set_frame_id() can also be passed directly to finalise_frame():
+   shm.finalise_frame(my_frame_counter);
+
+.. warning::
+
+   ``get_write_frame()``, ``set_frame_id()``, and ``finalise_frame()`` are
+   **not thread-safe with respect to each other**. They assume a single
+   writer per shared memory object. If multiple threads compute into
+   different portions of the *same* segment (e.g. lane-partitioned MVM
+   output), only **one** thread should call ``get_write_frame()`` per
+   frame — after a synchronization barrier ensures every thread is working
+   on the same segment — and only **one** thread (typically a dedicated
+   "mover" or coordinator) should call ``finalise_frame()``, once all
+   contributing threads have finished writing. Calling ``get_write_frame()``
+   independently from multiple threads without such coordination can
+   return different segment indices to different threads if a publish
+   happens between calls, leading to writes landing in inconsistent
+   segments.
 
 C Interface
 -----------

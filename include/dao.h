@@ -38,6 +38,12 @@
 #define DLL_EXPORT
 #endif
 
+#if defined(__GNUC__) || defined(__clang__)
+#define DAO_MAYBE_UNUSED __attribute__((unused))
+#else
+#define DAO_MAYBE_UNUSED
+#endif
+
  // BOTH old and new log system are available and maintained
  // New Log System
 #define LOG_LEVEL_ERROR 0
@@ -67,6 +73,21 @@ extern "C" {
 #endif
 
 // original Log System
+/** Size of the SHM name fields (IMAGE.name, IMAGE_METADATA.name): the longest
+ * SHM path dao accepts is DAO_SHM_NAME_LEN - 1 characters. */
+#define DAO_SHM_NAME_LEN 256
+
+/** First bytes of every SHM (IMAGE_METADATA.magic, .layout): an SHM made by a dao
+ * with another layout is refused instead of being misread. Bump the version
+ * whenever IMAGE_METADATA or IMAGE_KEYWORD change. The unversioned layout of
+ * earlier releases (80-byte name first) counts as version 1. */
+#define DAO_SHM_MAGIC          0x4D485344u   /**< 'DSHM' */
+#ifdef __APPLE__
+#define DAO_SHM_LAYOUT_VERSION 3u   /* 3: 16 semaphore counters (IMAGE_NB_SEMAPHORE), not 10 */
+#else
+#define DAO_SHM_LAYOUT_VERSION 2u   /* the semaphore counters exist on macOS only */
+#endif
+
 #define DAO_SUCCESS     0
 #define DAO_ERROR       1
 #define DAO_TIMEOUT     -1
@@ -92,7 +113,11 @@ extern "C" {
 #define __FILENAME__ (__builtin_strrchr(__FILE__, '/') ? __builtin_strrchr(__FILE__, '/') + 1 : __FILE__)
 #endif
 
-static int daoLogLevel = 0; // default 0 (warning+error)
+// This is a per-translation-unit static, not a true global: including this
+// header gives every .c/.cpp file its own private copy, so daoSetLogLevel()
+// only affects the TU it's called from. Some TUs never touch it (no
+// daoInfo/daoDebug/etc. calls), hence DAO_MAYBE_UNUSED.
+static int daoLogLevel DAO_MAYBE_UNUSED = 0; // default 0 (warning+error)
 
 #define daoError(fmt, ...) fprintf(stderr, ANSI_COLOR_RESET ANSI_COLOR_BLUE "%s " ANSI_COLOR_RESET ANSI_COLOR_RED "[error]" ANSI_COLOR_RESET " %s:%d: " fmt, daoBaseGetTimeStamp(), __FUNCTION__, __LINE__, ##__VA_ARGS__)
 #define	daoPrint(fmt, ...) \
@@ -119,7 +144,8 @@ extern "C"
     #define SHAREDMEMDIR        ""        /**< location of file mapped semaphores */
 
     #define SEMAPHORE_MAXVAL    1 	          /**< maximum value for each of the semaphore, mitigates warm-up time when processes catch up with data that has accumulated */
-    #define IMAGE_NB_SEMAPHORE  10            /**< Number of semaphores per image */
+    #define IMAGE_NB_SEMAPHORE  16            /**< Number of semaphores per image (one per reader) */
+    #define DAO_SEM_AUTO        (-1)          /**< semNb: this handle's own semaphore, one no other reader waits on */
     #define CIRCULAR_BUFFER_SIZE 1000         /**< Number of data in the cuircular buffer */
 
     #define DAO_MAX_COMBINE_CHANNELS 1024     /**< Maximum number of channels that can be combined by daoShmCombineShm2Shm */
@@ -216,10 +242,13 @@ extern "C"
      *
      */
     typedef struct {
-        /** @brief Image Name */
-        char name[80];
+        uint32_t magic;                /**< DAO_SHM_MAGIC                                           */
+        uint32_t layout;               /**< DAO_SHM_LAYOUT_VERSION                                  */
 
-        // mem offset = 80 when packed
+        /** @brief Image Name */
+        char name[DAO_SHM_NAME_LEN];
+
+        // mem offset = 264 when packed
 
         /** @brief Number of axis
          *
@@ -336,6 +365,17 @@ extern "C"
         uint32_t fifo_size;
         uint32_t fifo_last_written;
 
+        // GPU payload (daoShmCreateGpu), meaningful in md[0] only. Valid when
+        // gpu_magic == DAO_GPU_MAGIC; for CPU SHMs (zero-filled at creation)
+        // the payload is the data region of this file. For a GPU SHM that
+        // region is a host copy, kept up to date if gpu_flags has DAO_GPU_MIRROR.
+        uint32_t gpu_magic;
+        int32_t  gpu_device;            /**< CUDA ordinal in the creating process (informative)        */
+        uint8_t  gpu_uuid[16];          /**< GPU UUID; ordinals depend on CUDA_VISIBLE_DEVICES          */
+        uint32_t gpu_flags;             /**< DAO_GPU_MIRROR, ...                                        */
+        uint64_t gpu_size;              /**< bytes allocated on the GPU (rounded to its granularity)    */
+        uint64_t gpu_id;                /**< unique id of the allocation, matched against daoGpuShmd    */
+
         #ifdef DATA_PACKED
     } __attribute__((__packed__)) IMAGE_METADATA;
     #else
@@ -352,8 +392,8 @@ extern "C"
      */
     typedef struct          		/**< structure used to store data arrays                      */
     {
-        char name[80]; 				/**< local name (can be different from name in shared memory) */
-        // mem offset = 80
+        char name[DAO_SHM_NAME_LEN]; 	/**< local name (can be different from name in shared memory) */
+        // mem offset = 256
 
         /** @brief Image usage flag
          *
@@ -438,9 +478,10 @@ extern "C"
         IMAGE_KEYWORD* kw;
         // mem offset 136    
 
-        // PID of process that read shared memory stream
-        // Initialized at 0. Otherwise, when process is waiting on semaphore, its PID is written in this array
-        // The array can be used to look for available semaphores
+        // Semaphores this handle waits on (libdao's own bookkeeping, process memory; NULL
+        // until the first wait): [s] is this process's PID once the handle holds semaphore s
+        // (-PID: waits on it without holding it, another reader had it). On macOS the
+        // array is followed by the lock file of each semaphore (+1, 0: none).
         #ifdef _WIN32
         DWORD* semReadPID;
         #else
@@ -461,6 +502,10 @@ extern "C"
         // New FIFO members
         uint32_t fifo_last_read;
         uint64_t fifo_last_read_cnt0;
+
+        // GPU SHM (daoShmCreateGpu / daoShmOpen of a GPU SHM), NULL otherwise
+        void* d_array;                      /**< device pointer to the payload, valid in this process */
+        void* gpu;                          /**< private state of daoGpu.c                             */
 
         // total size is 152 byte = 1216 bit
         // (on Windows,  160 byte = 1280 bit)
@@ -484,6 +529,112 @@ extern "C" {
     DLL_EXPORT int daoGetLogLevel();
     DLL_EXPORT unsigned daoBaseIp2Int(const char* ip);
 
+    // ----------------------------------------------------------------------
+    // Primary SHM API. New code should use these.
+    // ----------------------------------------------------------------------
+
+    // creation
+    DLL_EXPORT int_fast8_t daoShmCreate(IMAGE* image, const char* name, long naxis, uint32_t* size,
+        uint8_t atype, int shared, int NBkw);
+    DLL_EXPORT int_fast8_t daoShmCreateFifo(IMAGE* image, const char* name, long naxis, uint32_t* size,
+        uint8_t atype, int shared, int NBkw, uint32_t fifo_size);
+    DLL_EXPORT int_fast8_t daoShmCreate1D(const char* name, uint32_t nbVal, IMAGE** image);
+    DLL_EXPORT int_fast8_t daoShmCreateSem(IMAGE* image, long NBsem);
+
+    // open / close
+    DLL_EXPORT int_fast8_t daoShmOpen(const char* name, IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmClose(IMAGE* image);
+
+    // write
+    DLL_EXPORT int_fast8_t daoShmSetData(IMAGE* image, void* im, uint32_t nbVal);
+    DLL_EXPORT int_fast8_t daoShmSetDataQuiet(IMAGE* image, void* im, uint32_t nbVal);
+    DLL_EXPORT int_fast8_t daoShmSetDataPart(IMAGE* image, char* im, uint32_t nbVal, uint32_t position,
+        uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber);
+    DLL_EXPORT int_fast8_t daoShmSetDataPartFinalize(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmSetDataPartFinalizeAt(IMAGE* image, int64_t ns);
+    DLL_EXPORT int_fast8_t daoShmCombine(IMAGE** imageCube, IMAGE* image, int nbChannel, int nbVal);
+
+    // read
+    DLL_EXPORT int_fast8_t daoShmGetData(IMAGE* image, void** segment_ptr, uint32_t* segment_idx, uint64_t* segment_cnt0);
+    DLL_EXPORT int_fast8_t daoShmGetDataNext(IMAGE* image, void** segment_ptr, uint32_t* segment_idx, uint64_t* segment_cnt0);
+    DLL_EXPORT int_fast8_t daoShmGetDataAt(IMAGE* image, void** segment_ptr, uint_fast32_t fifo_idx);
+    DLL_EXPORT int_fast8_t daoShmCheckOverwrite(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmResetReadTail(IMAGE* image, uint32_t* segment_idx, uint64_t* segment_cnt0);
+    DLL_EXPORT uint64_t    daoShmGetCounter(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmTimestampShm(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmTimestampShmAt(IMAGE* image, int64_t ns);
+
+    // wait / synchronize
+    // daoShmWait waits for the next frame on a semaphore of the SHM no other reader
+    // waits on: libdao picks it at the first wait and keeps it for this handle (open)
+    // until daoShmClose or the process ends. semNb DAO_SEM_AUTO in the calls below does
+    // the same; an explicit semNb is still honoured (with a warning if another reader
+    // already waits on it). One handle per waiting thread.
+    DLL_EXPORT int_fast8_t daoShmWait(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmWaitTimeout(IMAGE* image, const struct timespec* timeout);
+    DLL_EXPORT int32_t     daoShmClaimSem(IMAGE* image);                 /**< this handle's semaphore, or -1 */
+    DLL_EXPORT int_fast8_t daoShmSemInUse(IMAGE* image, int32_t semNb);  /**< 1: a reader waits on it, 0: free, -1: error */
+    DLL_EXPORT int_fast8_t daoShmReleaseSem(IMAGE* image);               /**< give them back (daoShmClose does it) */
+    DLL_EXPORT int_fast8_t daoShmWaitSem(IMAGE* image, int32_t semNb);
+    DLL_EXPORT int_fast8_t daoShmWaitSemTimeout(IMAGE* image, int32_t semNb, const struct timespec* timeout);
+    DLL_EXPORT int_fast8_t daoShmWaitCounter(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmWaitTargetCounter(IMAGE* image, uint64_t targetCnt0);
+    DLL_EXPORT int_fast8_t daoShmWaitData(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmPostSem(IMAGE* image, int32_t semNb);
+    DLL_EXPORT int_fast8_t daoShmPostSemAll(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmPostLog(IMAGE* image);
+
+    // ----------------------------------------------------------------------
+    // GPU SHM: metadata and semaphores in the /tmp file, payload on a GPU.
+    // The GPU payload is held by the daoGpuShmd daemon (started on demand), so
+    // it outlives the process that created it, including a crash; it is
+    // freed when the /tmp file is removed. daoShmOpen, daoShmSetData,
+    // daoShmGetData and daoShmClose handle GPU SHMs transparently; image->d_array
+    // is the device pointer for CUDA code. Streams are cudaStream_t / CUstream
+    // passed as void* (NULL = default stream). Linux + CUDA only.
+    // ----------------------------------------------------------------------
+    #define DAO_GPU_MAGIC   0x55504744u   /**< 'DGPU' in md[0].gpu_magic                  */
+    #define DAO_GPU_MIRROR  0x1u          /**< keep the /tmp host copy current on each update */
+
+    DLL_EXPORT int         daoShmGpuAvailable(void);
+    DLL_EXPORT int_fast8_t daoShmCreateGpu(IMAGE* image, const char* name, long naxis, uint32_t* size,
+        uint8_t atype, int device, int NBkw, uint32_t flags);
+    DLL_EXPORT int         daoShmIsGpu(const IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmBeginWrite(IMAGE* image);
+    DLL_EXPORT int_fast8_t daoShmCommit(IMAGE* image, void* stream);
+    DLL_EXPORT int_fast8_t daoShmCommitSync(IMAGE* image, void* stream);
+    DLL_EXPORT int_fast8_t daoShmSetDataDevice(IMAGE* image, const void* d_src, uint32_t nbVal, void* stream);
+    DLL_EXPORT int_fast8_t daoShmCopyToHost(IMAGE* image, void* dst, uint32_t nbVal);
+
+    // ----------------------------------------------------------------------
+    // Legacy names, kept for existing code. Each one forwards to the
+    // primary-API function it maps to (see comment above each):
+    //   daoShmImageCreate            -> daoShmCreate
+    //   daoShmImageCreate_FIFO       -> daoShmCreateFifo
+    //   daoShmInit1D                 -> daoShmCreate1D
+    //   daoShmImageCreateSem         -> daoShmCreateSem
+    //   daoShmShm2Img                -> daoShmOpen
+    //   daoShmCloseShm               -> daoShmClose
+    //   daoShmImage2Shm              -> daoShmSetData
+    //   daoShmImage2ShmQuiet         -> daoShmSetDataQuiet
+    //   daoShmImagePart2Shm          -> daoShmSetDataPart
+    //   daoShmImagePart2ShmFinalize  -> daoShmSetDataPartFinalize
+    //   daoShmCombineShm2Shm         -> daoShmCombine
+    //   daoShmGetNewestSegment       -> daoShmGetData
+    //   daoShmGetNextSegment         -> daoShmGetDataNext
+    //   daoShmGetArbitrarySegment    -> daoShmGetDataAt
+    //   daoShmCheckSegmentOverwrite  -> daoShmCheckOverwrite
+    //   daoShmResetTail              -> daoShmResetReadTail
+    //   daoShmWaitForSemaphore       -> daoShmWaitSem
+    //   daoShmWaitForSemaphoreTimeout-> daoShmWaitSemTimeout
+    //   daoShmWaitForCounter         -> daoShmWaitCounter
+    //   daoShmWaitForTargetCounter   -> daoShmWaitTargetCounter
+    //   daoShmWaitForNextSegment     -> daoShmWaitData
+    //   daoSemPost                   -> daoShmPostSem
+    //   daoSemPostAll                -> daoShmPostSemAll
+    //   daoSemLogPost                -> daoShmPostLog
+    // ----------------------------------------------------------------------
+
     DLL_EXPORT int_fast8_t daoShmInit1D(const char* name, uint32_t nbVal, IMAGE** image);
     DLL_EXPORT int_fast8_t daoShmShm2Img(const char* name, IMAGE* image);
     DLL_EXPORT int_fast8_t daoShmImage2Shm(void* im, uint32_t nbVal, IMAGE* image);
@@ -502,7 +653,6 @@ extern "C" {
     DLL_EXPORT int_fast8_t daoShmWaitForSemaphoreTimeout(IMAGE* image, int32_t semNb, const struct timespec* timeout);
     DLL_EXPORT int_fast8_t daoShmWaitForCounter(IMAGE* image);
     DLL_EXPORT int_fast8_t daoShmWaitForTargetCounter(IMAGE* image, uint64_t targetCnt0);
-    DLL_EXPORT uint64_t    daoShmGetCounter(IMAGE* image);
 
     DLL_EXPORT int_fast8_t daoShmGetNextSegment(IMAGE* image, void** segment_ptr, uint32_t* segment_idx, uint64_t* segment_cnt0);
     DLL_EXPORT int_fast8_t daoShmWaitForNextSegment(IMAGE* image);
@@ -512,7 +662,6 @@ extern "C" {
     DLL_EXPORT int_fast8_t daoShmResetTail(IMAGE* image, uint32_t* segment_idx, uint64_t* segment_cnt0);
 
     DLL_EXPORT int_fast8_t daoShmCloseShm(IMAGE* image);
-    DLL_EXPORT int_fast8_t daoShmTimestampShm(IMAGE* image);
 
     DLL_EXPORT int_fast8_t daoSemPost(IMAGE* image, int32_t semNb);
     DLL_EXPORT int_fast8_t daoSemPostAll(IMAGE* image);

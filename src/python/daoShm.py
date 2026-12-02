@@ -183,6 +183,12 @@ def daoType2CtypesType(daoType):
 
     return ctypesType
 
+# Must match dao.h: size of the SHM name fields, and the SHM layout it describes
+DAO_SHM_NAME_LEN = 256
+DAO_SHM_MAGIC = 0x4D485344
+DAO_SHM_LAYOUT_VERSION = 3 if sys.platform == 'darwin' else 2   # macOS: 16 semaphore counters
+IMAGE_NB_SEMAPHORE = 16                                          # semaphores per SHM (dao.h)
+
 # Define the struct timespec structure
 class timespec(ctypes.Structure):
     _fields_ = [
@@ -215,7 +221,9 @@ if sys.platform == "darwin":
             ]
 
         _fields_ = [
-            ("name", ctypes.c_char * 80),
+            ("magic", ctypes.c_uint32),          # DAO_SHM_MAGIC
+            ("layout", ctypes.c_uint32),         # DAO_SHM_LAYOUT_VERSION
+            ("name", ctypes.c_char * DAO_SHM_NAME_LEN),
             ("naxis", ctypes.c_uint8),
             ("size", ctypes.c_uint32 * 3),
             ("nelement", ctypes.c_uint64),
@@ -236,11 +244,18 @@ if sys.platform == "darwin":
             ("lastNb", ctypes.c_uint32),
             ("packetNb", ctypes.c_uint32),
             ("packetTotal", ctypes.c_uint32),
-            ("lastNbArray", ctypes.c_uint64 * 512),
-            ("semCounter", ctypes.c_uint32 * 10),
+            ("lastNbArray", ctypes.c_uint64 * 2024),
+            ("semCounter", ctypes.c_uint32 * IMAGE_NB_SEMAPHORE),
             ("semLogCounter", ctypes.c_uint32),
             ("fifo_size", ctypes.c_uint32),
-            ("fifo_last_written", ctypes.c_uint32)
+            ("fifo_last_written", ctypes.c_uint32),
+            # GPU payload (daoShmCreateGpu), see dao.h
+            ("gpu_magic", ctypes.c_uint32),
+            ("gpu_device", ctypes.c_int32),
+            ("gpu_uuid", ctypes.c_uint8 * 16),
+            ("gpu_flags", ctypes.c_uint32),
+            ("gpu_size", ctypes.c_uint64),
+            ("gpu_id", ctypes.c_uint64)
         ]
 else:
     # Define the IMAGE_METADATA structure
@@ -252,7 +267,9 @@ else:
             ]
 
         _fields_ = [
-            ("name", ctypes.c_char * 80),
+            ("magic", ctypes.c_uint32),          # DAO_SHM_MAGIC
+            ("layout", ctypes.c_uint32),         # DAO_SHM_LAYOUT_VERSION
+            ("name", ctypes.c_char * DAO_SHM_NAME_LEN),
             ("naxis", ctypes.c_uint8),
             ("size", ctypes.c_uint32 * 3),
             ("nelement", ctypes.c_uint64),
@@ -273,9 +290,16 @@ else:
             ("lastNb", ctypes.c_uint32),
             ("packetNb", ctypes.c_uint32),
             ("packetTotal", ctypes.c_uint32),
-            ("lastNbArray", ctypes.c_uint64 * 512),
+            ("lastNbArray", ctypes.c_uint64 * 2024),
             ("fifo_size", ctypes.c_uint32),
-            ("fifo_last_written", ctypes.c_uint32)
+            ("fifo_last_written", ctypes.c_uint32),
+            # GPU payload (daoShmCreateGpu), see dao.h
+            ("gpu_magic", ctypes.c_uint32),
+            ("gpu_device", ctypes.c_int32),
+            ("gpu_uuid", ctypes.c_uint8 * 16),
+            ("gpu_flags", ctypes.c_uint32),
+            ("gpu_size", ctypes.c_uint64),
+            ("gpu_id", ctypes.c_uint64)
         ]
     
 
@@ -299,7 +323,7 @@ if sys.platform == "win32":
     #        ]
             
         _fields_ = [
-            ('name', ctypes.c_char * 80),
+            ('name', ctypes.c_char * DAO_SHM_NAME_LEN),
             ('used', ctypes.c_uint8),
             ('shmfd', ctypes.POINTER(ctypes.c_void_p)),
             ('memsize', ctypes.c_uint64),
@@ -313,7 +337,10 @@ if sys.platform == "win32":
             ('semWritePID', ctypes.POINTER(ctypes.c_int32)),
             ('shmfm', ctypes.POINTER(ctypes.c_void_p)),
             ('fifo_last_read', ctypes.c_uint32),
-            ('fifo_last_read_cnt0', ctypes.c_uint64)
+            ('fifo_last_read_cnt0', ctypes.c_uint64),
+            # GPU SHM: device pointer of the payload, private GPU state
+            ('d_array', ctypes.c_void_p),
+            ('gpu', ctypes.c_void_p)
         ]
 else:
     # Define the IMAGE structure
@@ -335,7 +362,7 @@ else:
     #        ]
             
         _fields_ = [
-            ('name', ctypes.c_char * 80),
+            ('name', ctypes.c_char * DAO_SHM_NAME_LEN),
             ('used', ctypes.c_uint8),
             ('shmfd', ctypes.c_int32),
             ('memsize', ctypes.c_uint64),
@@ -348,7 +375,10 @@ else:
             ('semReadPID', ctypes.POINTER(ctypes.c_int32)),
             ('semWritePID', ctypes.POINTER(ctypes.c_int32)),
             ('fifo_last_read', ctypes.c_uint32),
-            ('fifo_last_read_cnt0', ctypes.c_uint64)
+            ('fifo_last_read_cnt0', ctypes.c_uint64),
+            # GPU SHM: device pointer of the payload, private GPU state
+            ('d_array', ctypes.c_void_p),
+            ('gpu', ctypes.c_void_p)
         ]
 
 class shm:
@@ -358,70 +388,73 @@ class shm:
     DAO_OVERWRITE = -2
     DAO_NOTREADY = -3
 
-    def __init__(self, fname=None, data=None, nbkw=0, pubPort=5555, subPort=5555, subHost='localhost', logLevel=0, depth=1):
-        # int8_t daoShmInit1D(const char *name, char *prefix, uint32_t nbVal, IMAGE **image);
-        self.daoShmInit1D = daoLib.daoShmInit1D
-        self.daoShmInit1D.argtypes = [
+    def __init__(self, fname=None, data=None, nbkw=0, pubPort=5555, subPort=5555, subHost='localhost', logLevel=0, depth=1,
+                 gpu=None, mirror=True):
+        # gpu: CUDA device index to create a GPU SHM (payload on the GPU, see
+        #      daoShmCreateGpu); only used with data. mirror: keep the /tmp host
+        #      copy current, so CPU readers and tools keep working.
+        # int8_t daoShmCreate1D(const char *name, uint32_t nbVal, IMAGE **image);
+        self.daoShmCreate1D = daoLib.daoShmCreate1D
+        self.daoShmCreate1D.argtypes = [
             ctypes.c_char_p,
-            ctypes.POINTER(ctypes.c_char),
             ctypes.c_uint32,
             ctypes.POINTER(ctypes.POINTER(IMAGE))
         ]
-        self.daoShmInit1D.restype = ctypes.c_int8
+        self.daoShmCreate1D.restype = ctypes.c_int8
 
         # set the log level
         setLogLevel(logLevel)
 
-        # int8_t daoShmShm2Img(const char *name, char *prefix, IMAGE *image);
-        self.daoShmShm2Img = daoLib.daoShmShm2Img
-        self.daoShmShm2Img.argtypes = [
+        # int8_t daoShmOpen(const char *name, IMAGE *image);
+        self.daoShmOpen = daoLib.daoShmOpen
+        self.daoShmOpen.argtypes = [
             ctypes.c_char_p,
             ctypes.POINTER(IMAGE)
         ]
-        self.daoShmShm2Img.restype = ctypes.c_int8
+        self.daoShmOpen.restype = ctypes.c_int8
 
-        # int8_t daoShmImage2Shm(void *procim, uint32_t nbVal, IMAGE *image);
-        self.daoShmImage2Shm = daoLib.daoShmImage2Shm
-        self.daoShmImage2Shm.argtypes = [
+        # int8_t daoShmSetData(IMAGE *image, void *im, uint32_t nbVal);
+        self.daoShmSetData = daoLib.daoShmSetData
+        self.daoShmSetData.argtypes = [
+            ctypes.POINTER(IMAGE),
             ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(IMAGE)
+            ctypes.c_uint32
         ]
-        self.daoShmImage2Shm.restype = ctypes.c_int8
+        self.daoShmSetData.restype = ctypes.c_int8
 
-        # int8_t daoShmImage2ShmQuiet(void *procim, uint32_t nbVal, IMAGE *image);
-        self.daoShmImage2ShmQuiet = daoLib.daoShmImage2ShmQuiet
-        self.daoShmImage2ShmQuiet.argtypes = [
+        # int8_t daoShmSetDataQuiet(IMAGE *image, void *im, uint32_t nbVal);
+        self.daoShmSetDataQuiet = daoLib.daoShmSetDataQuiet
+        self.daoShmSetDataQuiet.argtypes = [
+            ctypes.POINTER(IMAGE),
             ctypes.c_void_p,
-            ctypes.c_uint32,
-            ctypes.POINTER(IMAGE)
+            ctypes.c_uint32
         ]
-        self.daoShmImage2ShmQuiet.restype = ctypes.c_int8
+        self.daoShmSetDataQuiet.restype = ctypes.c_int8
 
-        # int8_t daoShmImagePart2Shm(char *procim, uint32_t nbVal, IMAGE *image, uint32_t position,
-        #                             uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber);
-        self.daoShmImagePart2Shm = daoLib.daoShmImagePart2Shm
-        self.daoShmImagePart2Shm.argtypes = [
+        # int8_t daoShmSetDataPart(IMAGE *image, char *im, uint32_t nbVal, uint32_t position,
+        #                          uint16_t packetId, uint16_t packetTotal, uint64_t frameNumber);
+        self.daoShmSetDataPart = daoLib.daoShmSetDataPart
+        self.daoShmSetDataPart.argtypes = [
+            ctypes.POINTER(IMAGE),
             ctypes.POINTER(ctypes.c_char),
             ctypes.c_uint32,
-            ctypes.POINTER(IMAGE),
             ctypes.c_uint32,
             ctypes.c_uint16,
             ctypes.c_uint16,
             ctypes.c_uint64
         ]
-        self.daoShmImagePart2Shm.restype = ctypes.c_int8
+        self.daoShmSetDataPart.restype = ctypes.c_int8
 
-        # int8_t daoShmImagePart2ShmFinalize(IMAGE *image);
-        self.daoShmImagePart2ShmFinalize = daoLib.daoShmImagePart2ShmFinalize
-        self.daoShmImagePart2ShmFinalize.argtypes = [ctypes.POINTER(IMAGE)]
-        self.daoShmImagePart2ShmFinalize.restype = ctypes.c_int8
+        # int8_t daoShmSetDataPartFinalize(IMAGE *image);
+        self.daoShmSetDataPartFinalize = daoLib.daoShmSetDataPartFinalize
+        self.daoShmSetDataPartFinalize.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmSetDataPartFinalize.restype = ctypes.c_int8
 
 
-        # int8_t daoShmImageCreate_FIFO(IMAGE *image, const char *name, long naxis, uint32_t *size,
-        #                              uint8_t atype, int shared, int NBkw);
-        self.daoShmImageCreate_FIFO = daoLib.daoShmImageCreate_FIFO
-        self.daoShmImageCreate_FIFO.argtypes = [
+        # int8_t daoShmCreateFifo(IMAGE *image, const char *name, long naxis, uint32_t *size,
+        #                         uint8_t atype, int shared, int NBkw, uint32_t fifo_size);
+        self.daoShmCreateFifo = daoLib.daoShmCreateFifo
+        self.daoShmCreateFifo.argtypes = [
             ctypes.POINTER(IMAGE),
             ctypes.c_char_p,
             ctypes.c_long,
@@ -431,12 +464,12 @@ class shm:
             ctypes.c_int,
             ctypes.c_uint32
         ]
-        self.daoShmImageCreate_FIFO.restype = ctypes.c_int8
+        self.daoShmCreateFifo.restype = ctypes.c_int8
 
-        # int8_t daoShmImageCreate(IMAGE *image, const char *name, long naxis, uint32_t *size,
-        #                              uint8_t atype, int shared, int NBkw);
-        self.daoShmImageCreate = daoLib.daoShmImageCreate
-        self.daoShmImageCreate.argtypes = [
+        # int8_t daoShmCreate(IMAGE *image, const char *name, long naxis, uint32_t *size,
+        #                     uint8_t atype, int shared, int NBkw);
+        self.daoShmCreate = daoLib.daoShmCreate
+        self.daoShmCreate.argtypes = [
             ctypes.POINTER(IMAGE),
             ctypes.c_char_p,
             ctypes.c_long,
@@ -445,73 +478,105 @@ class shm:
             ctypes.c_int,
             ctypes.c_int
         ]
-        self.daoShmImageCreate.restype = ctypes.c_int8
+        self.daoShmCreate.restype = ctypes.c_int8
 
-        # int8_t daoShmCombineShm2Shm(IMAGE **imageCude, IMAGE *image, int nbChannel, int nbVal);
-        self.daoShmCombineShm2Shm = daoLib.daoShmCombineShm2Shm
-        self.daoShmCombineShm2Shm.argtypes = [
+        # int8_t daoShmCombine(IMAGE **imageCube, IMAGE *image, int nbChannel, int nbVal);
+        self.daoShmCombine = daoLib.daoShmCombine
+        self.daoShmCombine.argtypes = [
             ctypes.POINTER(ctypes.POINTER(IMAGE)),
             ctypes.POINTER(IMAGE),
             ctypes.c_int,
             ctypes.c_int
         ]
-        self.daoShmCombineShm2Shm.restype = ctypes.c_int8
+        self.daoShmCombine.restype = ctypes.c_int8
 
         # uint64_t daoShmGetCounter(IMAGE *image);
         self.daoShmGetCounter = daoLib.daoShmGetCounter
         self.daoShmGetCounter.argtypes = [ctypes.POINTER(IMAGE)]
         self.daoShmGetCounter.restype = ctypes.c_uint64
 
-        self.daoShmWaitForSemaphore = daoLib.daoShmWaitForSemaphore
-        self.daoShmWaitForSemaphore.argtypes = [
+        self.daoShmWaitSem = daoLib.daoShmWaitSem
+        self.daoShmWaitSem.argtypes = [
             ctypes.POINTER(IMAGE),
             ctypes.c_int32
         ]
-        self.daoShmWaitForSemaphore.restype = ctypes.c_int8
+        self.daoShmWaitSem.restype = ctypes.c_int8
 
-        self.daoShmWaitForSemaphoreTimeout = daoLib.daoShmWaitForSemaphoreTimeout
-        self.daoShmWaitForSemaphoreTimeout.argtypes = [
+        self.daoShmWaitSemTimeout = daoLib.daoShmWaitSemTimeout
+        self.daoShmWaitSemTimeout.argtypes = [
             ctypes.POINTER(IMAGE),
             ctypes.c_int32,
             ctypes.POINTER(timespec)
         ]
-        self.daoShmWaitForSemaphoreTimeout.restype = ctypes.c_int8
+        self.daoShmWaitSemTimeout.restype = ctypes.c_int8
 
-        self.daoShmWaitForCounter = daoLib.daoShmWaitForCounter
-        self.daoShmWaitForCounter.argtypes = [ctypes.POINTER(IMAGE)]
-        self.daoShmWaitForCounter.restype = ctypes.c_int8
+        # this handle's own semaphore (dao.h, DAO_SEM_AUTO)
+        self.daoShmClaimSem = daoLib.daoShmClaimSem
+        self.daoShmClaimSem.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmClaimSem.restype = ctypes.c_int32
 
-        # new FIFO functions
-        self.daoShmGetNextSegment = daoLib.daoShmGetNextSegment
-        self.daoShmGetNextSegment.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_void_p),\
+        self.daoShmSemInUse = daoLib.daoShmSemInUse
+        self.daoShmSemInUse.argtypes = [ctypes.POINTER(IMAGE), ctypes.c_int32]
+        self.daoShmSemInUse.restype = ctypes.c_int8
+
+        self.daoShmReleaseSem = daoLib.daoShmReleaseSem
+        self.daoShmReleaseSem.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmReleaseSem.restype = ctypes.c_int8
+
+        self.daoShmWaitCounter = daoLib.daoShmWaitCounter
+        self.daoShmWaitCounter.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmWaitCounter.restype = ctypes.c_int8
+
+        # FIFO functions
+        self.daoShmGetDataNext = daoLib.daoShmGetDataNext
+        self.daoShmGetDataNext.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_void_p),\
                                               ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint64)]
-        self.daoShmGetNextSegment.restype = ctypes.c_int8
+        self.daoShmGetDataNext.restype = ctypes.c_int8
 
-        self.daoShmWaitForNextSegment = daoLib.daoShmWaitForNextSegment
-        self.daoShmWaitForNextSegment.argtypes = [ctypes.POINTER(IMAGE)]
-        self.daoShmWaitForNextSegment.restype = ctypes.c_int8
+        self.daoShmWaitData = daoLib.daoShmWaitData
+        self.daoShmWaitData.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmWaitData.restype = ctypes.c_int8
 
-        self.daoShmGetArbitrarySegment = daoLib.daoShmGetArbitrarySegment
-        self.daoShmGetArbitrarySegment.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
-        self.daoShmGetArbitrarySegment.restype = ctypes.c_int8
+        self.daoShmGetDataAt = daoLib.daoShmGetDataAt
+        self.daoShmGetDataAt.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint32]
+        self.daoShmGetDataAt.restype = ctypes.c_int8
 
-        self.daoShmGetNewestSegment = daoLib.daoShmGetNewestSegment
-        self.daoShmGetNewestSegment.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_void_p),\
+        self.daoShmGetData = daoLib.daoShmGetData
+        self.daoShmGetData.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_void_p),\
                                               ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint64)]
-        self.daoShmGetNewestSegment.restype = ctypes.c_int8
+        self.daoShmGetData.restype = ctypes.c_int8
 
-        self.daoShmCheckSegmentOverwrite = daoLib.daoShmCheckSegmentOverwrite
-        self.daoShmCheckSegmentOverwrite.argtypes = [ctypes.POINTER(IMAGE)]
-        self.daoShmCheckSegmentOverwrite.restype = ctypes.c_int8
+        self.daoShmCheckOverwrite = daoLib.daoShmCheckOverwrite
+        self.daoShmCheckOverwrite.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmCheckOverwrite.restype = ctypes.c_int8
 
-        self.daoShmResetTail = daoLib.daoShmResetTail
-        self.daoShmResetTail.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint64)]
-        self.daoShmResetTail.restype = ctypes.c_int8
-        
-        # int8_t daoShmCloseShm(IMAGE *image);
-        self.daoShmCloseShm = daoLib.daoShmCloseShm
-        self.daoShmCloseShm.argtypes = [ctypes.POINTER(IMAGE)]
-        self.daoShmCloseShm.restype = ctypes.c_int8
+        self.daoShmResetReadTail = daoLib.daoShmResetReadTail
+        self.daoShmResetReadTail.argtypes = [ctypes.POINTER(IMAGE), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint64)]
+        self.daoShmResetReadTail.restype = ctypes.c_int8
+
+        # int8_t daoShmClose(IMAGE *image);
+        self.daoShmClose = daoLib.daoShmClose
+        self.daoShmClose.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmClose.restype = ctypes.c_int8
+
+        # GPU SHMs (daoGpu.c)
+        self.daoShmCreateGpu = daoLib.daoShmCreateGpu
+        self.daoShmCreateGpu.argtypes = [ctypes.POINTER(IMAGE), ctypes.c_char_p, ctypes.c_long,
+                                         ctypes.POINTER(ctypes.c_uint32), ctypes.c_uint8, ctypes.c_int,
+                                         ctypes.c_int, ctypes.c_uint32]
+        self.daoShmCreateGpu.restype = ctypes.c_int8
+        self.daoShmIsGpu = daoLib.daoShmIsGpu
+        self.daoShmIsGpu.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmIsGpu.restype = ctypes.c_int
+        self.daoShmCommit = daoLib.daoShmCommit
+        self.daoShmCommit.argtypes = [ctypes.POINTER(IMAGE), ctypes.c_void_p]
+        self.daoShmCommit.restype = ctypes.c_int8
+        self.daoShmCommitSync = daoLib.daoShmCommitSync
+        self.daoShmCommitSync.argtypes = [ctypes.POINTER(IMAGE), ctypes.c_void_p]
+        self.daoShmCommitSync.restype = ctypes.c_int8
+        self.daoShmBeginWrite = daoLib.daoShmBeginWrite
+        self.daoShmBeginWrite.argtypes = [ctypes.POINTER(IMAGE)]
+        self.daoShmBeginWrite.restype = ctypes.c_int8
 
         self.image=IMAGE()
         if fname == '':
@@ -522,26 +587,59 @@ class shm:
                 depth = 1
 
             log.info("%s will be created or overwritten" % (fname,))
+            data = np.asarray(data)
+            if data.ndim == 0:
+                data = data.reshape(1)          # a scalar: a 1-D SHM of one element
+            if data.ndim > 3 or data.size == 0:
+                raise ValueError("daoShm.shm: '%s': shape %s, a SHM has 1 to 3 axes of at least "
+                                 "one element" % (fname, data.shape))
             dataSize = data.shape
-            self.daoShmImageCreate_FIFO(ctypes.byref(self.image), fname.encode('utf-8'), len(dataSize),\
+            if gpu is not None:
+                if depth != 1:
+                    raise ValueError("daoShm.shm: FIFO (depth > 1) GPU SHMs are not supported")
+                result = self.daoShmCreateGpu(ctypes.byref(self.image), fname.encode('utf-8'), len(dataSize),
+                                              (ctypes.c_uint32 * len(dataSize))(*dataSize),
+                                              npType2DaoType(data), int(gpu), nbkw,
+                                              1 if mirror else 0)
+                if result != self.DAO_SUCCESS:
+                    raise OSError("daoShm.shm: failed to create GPU SHM '%s' on device %s" % (fname, gpu))
+            else:
+                result = self.daoShmCreateFifo(ctypes.byref(self.image), fname.encode('utf-8'), len(dataSize),\
                                 (ctypes.c_uint32 * len(dataSize))(*dataSize),\
                                 npType2DaoType(data), 1, 0, depth)
+                if result != self.DAO_SUCCESS:
+                    raise OSError("daoShm.shm: failed to create SHM '%s'" % (fname,))
             if data.flags['C_CONTIGUOUS']:
                 cData = data.ctypes.data_as(ctypes.c_void_p)
             else:
                 cData = np.ascontiguousarray(data).ctypes.data_as(ctypes.c_void_p)
             nbVal = ctypes.c_uint32(data.size)
             # Call the daoShmImage2Shm function to feel the SHM
-            result = self.daoShmImage2Shm(cData, nbVal, ctypes.byref(self.image))
+            result = self.daoShmSetData(ctypes.byref(self.image), cData, nbVal)
         else:
             # log.info("loading existing %s " % (fname))
-            result = self.daoShmShm2Img(fname.encode('utf-8'), ctypes.byref(self.image))
+            # Fail cleanly instead of letting the C layer mmap nothing and
+            # segfault later on the first get_data()/set_data().
+            if fname is None or not os.path.isfile(fname):
+                raise FileNotFoundError(
+                    "daoShm.shm: shared memory file '%s' does not exist" % (fname,))
+            result = self.daoShmOpen(fname.encode('utf-8'), ctypes.byref(self.image))
+            if result != self.DAO_SUCCESS:
+                raise OSError(
+                    "daoShm.shm: failed to load shared memory file '%s' "
+                    "(dao error %d)" % (fname, result))
+        # Cache the SHM element type and count once. atype/naxis/size/nelement are
+        # written only at creation and never mutated, so set_data() can validate
+        # incoming arrays against these cached ints for a few tens of ns instead
+        # of walking the ctypes metadata struct on every call.
+        self._cache_expected_type()
         # Publisher
         self.pubPort = pubPort
         self.pubContext = 0# zmq.Context()
         
         self.pubEvent = Event()
-        self.pubThread = Thread(target = self.publish)
+        self._pubThread = None          # made on first use (pubThread): it refers back to this
+                                        # object, which would then not be freed when dropped
         self.pubEnable = False
         self.last_received_counter = 0  # Track last counter received from subscription
         #self.pubThread.start()
@@ -550,9 +648,58 @@ class shm:
         self.subHost = subHost
         self.subContext = 0 # zmq.Context()
         self.subEvent = Event()
-        self.subThread = Thread(target = self.subscribe)
+        self._subThread = None          # made on first use (subThread)
         self.subEnable = False
         #self.subThread.start()
+
+    @property
+    def pubThread(self):
+        ''' The thread publishing this SHM (publish), made on first use. '''
+        if self._pubThread is None:
+            self._pubThread = Thread(target=self.publish)
+        return self._pubThread
+
+    @pubThread.setter
+    def pubThread(self, thread):
+        self._pubThread = thread
+
+    @property
+    def subThread(self):
+        ''' The thread subscribing to a remote SHM (subscribe), made on first use. '''
+        if self._subThread is None:
+            self._subThread = Thread(target=self.subscribe)
+        return self._subThread
+
+    @subThread.setter
+    def subThread(self, thread):
+        self._subThread = thread
+
+    def _frame_shape(self):
+        ''' The numpy shape of one frame: the first naxis sizes of the SHM,
+        (n,) for a 1-D SHM, (rows, cols) for 2-D, (n0, n1, n2) for 3-D. '''
+        md = self.image.md.contents
+        return tuple(int(md.size[i]) for i in range(md.naxis))
+
+    def _cache_expected_type(self):
+        ''' --------------------------------------------------------------
+        Cache the SHM element dtype (as np.dtype.num) and element count so
+        set_data() can validate incoming arrays cheaply. Silently disables
+        the check if the metadata cannot be read.
+        '''
+        self._expected_dtype_num = None
+        self._expected_nelement = None
+        try:
+            md = self.image.md.contents
+            npType = daoType2NpType(md.atype)
+            if npType is not None:
+                self._expected_dtype_num = np.dtype(npType).num
+            naxis = md.naxis
+            nelement = 1
+            for i in range(naxis):
+                nelement *= md.size[i]
+            self._expected_nelement = int(nelement)
+        except (ValueError, AttributeError):
+            pass
 
     def set_data(self, data):
         ''' --------------------------------------------------------------
@@ -562,6 +709,22 @@ class shm:
         ----------
         - data: the array to upload to SHM
         '''
+        # Cheap guard against a caller passing an array whose dtype or element
+        # count does not match the SHM. The C layer trusts data.size as the
+        # memcpy count and reads the element size from the SHM's own atype, so a
+        # mismatch means silent corruption (wrong dtype) or a buffer overrun
+        # (too many elements). Costs ~50 ns; the SHM type/geometry is immutable.
+        if self._expected_dtype_num is not None \
+                and data.dtype.num != self._expected_dtype_num:
+            raise TypeError(
+                "set_data: array dtype %s does not match SHM type (dao atype %d)"
+                % (data.dtype, self.image.md.contents.atype))
+        if self._expected_nelement is not None \
+                and data.size != self._expected_nelement:
+            raise ValueError(
+                "set_data: array has %d elements but SHM expects %d"
+                % (data.size, self._expected_nelement))
+
         # Call the daoShmImage2Shm function to feel the SHM
         if data.flags['C_CONTIGUOUS']:
             cData = data.ctypes.data_as(ctypes.c_void_p)
@@ -569,9 +732,9 @@ class shm:
             cData = np.ascontiguousarray(data).ctypes.data_as(ctypes.c_void_p)
 
         nbVal = ctypes.c_uint32(data.size)
-        result = self.daoShmImage2Shm(cData, nbVal, ctypes.byref(self.image))
+        result = self.daoShmSetData(ctypes.byref(self.image), cData, nbVal)
 
-    def get_data_next(self, wait=False, reform=True):
+    def get_data_next(self, wait=False, reform=True, x=None, y=None):
         ''' --------------------------------------------------------------
         Reads and returns the next data part of the SHM file
 
@@ -579,10 +742,13 @@ class shm:
         ----------
         - wait: integer (last index) if not False, waits image update
         - reform: boolean, if True, reshapes the array in a 2-3D format
+        - x, y: optional slice objects to extract only a sub-region of the
+                image (e.g. x=slice(5,10), y=slice(10,15) for a 5x5 crop).
+                Same convention as get_data.
         -------------------------------------------------------------- '''
 
         if wait == True:
-            result = self.daoShmWaitForNextSegment(ctypes.byref(self.image))
+            result = self.daoShmWaitData(ctypes.byref(self.image))
             if result != 0:
                 log.error("Error waiting for counter")
                 return None
@@ -591,38 +757,39 @@ class shm:
         temp32 = ctypes.c_uint32()
         temp64 = ctypes.c_uint64()
         
-        result = self.daoShmGetNextSegment(ctypes.byref(self.image), ctypes.byref(arrayPtr),\
+        result = self.daoShmGetDataNext(ctypes.byref(self.image), ctypes.byref(arrayPtr),\
                                            ctypes.byref(temp32),  ctypes.byref(temp64))
         
         data = None
         
         if result == self.DAO_SUCCESS or result == self.DAO_OVERWRITE:
-            arraySize = np.ctypeslib.as_array(ctypes.cast(self.image.md.contents.size,\
-                                                        ctypes.POINTER(ctypes.c_uint32)), shape=(3,))
-
             arrayPtr = ctypes.cast(arrayPtr,\
                                 ctypes.POINTER(daoType2CtypesType(self.image.md.contents.atype)))
-            #data=np.ctypeslib.as_array(arrayPtr, shape=(self.image.md.contents.nelement,)).astype(daoType2NpType(self.image.md.contents.atype))
-            if arraySize[2] == 0:
-                if arraySize[1] == 0:
-                    data=np.ctypeslib.as_array(arrayPtr, shape=(arraySize[0],))#.astype(daoType2NpType(self.image.md.contents.atype))
+            data = np.ctypeslib.as_array(arrayPtr, shape=self._frame_shape())
+
+            # Apply the requested ROI to the zero-copy view *before* the
+            # complex-reconstruction/cast below, so only the sub-region ends
+            # up being copied out of shared memory instead of the whole frame.
+            if x is not None or y is not None:
+                ySlice = y if y is not None else slice(None)
+                xSlice = x if x is not None else slice(None)
+                if data.ndim == 1:
+                    data = data[xSlice]
                 else:
-                    data=np.ctypeslib.as_array(arrayPtr, shape=(arraySize[0], arraySize[1]))#.astype(daoType2NpType(self.image.md.contents.atype))
-            else:
-                data=np.ctypeslib.as_array(arrayPtr, shape=(arraySize[0], arraySize[1], arraySize[2]))#.astype(daoType2NpType(self.image.md.contents.atype))
+                    data = data[ySlice, xSlice]
 
             # Check if the dtype is structured (i.e., for complex types)
             if data.dtype.fields is not None and 'real' in data.dtype.fields and 'imag' in data.dtype.fields:
                 # Reconstruct complex array by combining real and imaginary parts
                 data = data['real'] + 1j * data['imag']
-            
+
             # Cast to the desired NumPy type (e.g., complex64, complex128, or float, or...)
             data = data.astype(daoType2NpType(self.image.md.contents.atype))
-        
+
         return (result, data)
     
 
-    def get_data_arbitrary(self, index):
+    def get_data_arbitrary(self, index, x=None, y=None):
         ''' --------------------------------------------------------------
         Reads and returns the requested data segment of the SHM file
 
@@ -630,6 +797,9 @@ class shm:
         ----------
         - wait: integer (last index) if not False, waits image update
         - reform: boolean, if True, reshapes the array in a 2-3D format
+        - x, y: optional slice objects to extract only a sub-region of the
+                image (e.g. x=slice(5,10), y=slice(10,15) for a 5x5 crop).
+                Same convention as get_data.
         -------------------------------------------------------------- '''
 
         # First, check the requested number of items is valid
@@ -638,94 +808,212 @@ class shm:
         
         arrayPtr = ctypes.c_void_p(None)
         
-        result = self.daoShmGetArbitrarySegment(ctypes.byref(self.image), ctypes.byref(arrayPtr),\
+        result = self.daoShmGetDataAt(ctypes.byref(self.image), ctypes.byref(arrayPtr),\
                                            ctypes.c_uint32(fifo_idx))
 
         # Cast our void pointer to the desired type
         arrayPtr = ctypes.cast(arrayPtr.value,\
                                ctypes.POINTER(daoType2CtypesType(self.image.md.contents.atype)))
 
-        # Get the array size
-        arraySize = np.ctypeslib.as_array(ctypes.cast(self.image.md.contents.size,\
-                                                      ctypes.POINTER(ctypes.c_uint32)), shape=(3,))
+        data = np.ctypeslib.as_array(arrayPtr, shape=self._frame_shape())
 
-        #data=np.ctypeslib.as_array(arrayPtr, shape=(self.image.md.contents.nelement,)).astype(daoType2NpType(self.image.md.contents.atype))
-        if arraySize[2] == 0:
-            if arraySize[1] == 0:
-                data=np.ctypeslib.as_array(arrayPtr, shape=(arraySize[0],))#.astype(daoType2NpType(self.image.md.contents.atype))
+        # Apply the requested ROI to the zero-copy view *before* the
+        # complex-reconstruction/cast below, so only the sub-region ends up
+        # being copied out of shared memory instead of the whole frame.
+        if x is not None or y is not None:
+            ySlice = y if y is not None else slice(None)
+            xSlice = x if x is not None else slice(None)
+            if data.ndim == 1:
+                data = data[xSlice]
             else:
-                data=np.ctypeslib.as_array(arrayPtr, shape=(arraySize[0], arraySize[1]))#.astype(daoType2NpType(self.image.md.contents.atype))
-        else:
-            data=np.ctypeslib.as_array(arrayPtr, shape=(arraySize[0], arraySize[1], arraySize[2]))#.astype(daoType2NpType(self.image.md.contents.atype))
+                data = data[ySlice, xSlice]
 
         # Check if the dtype is structured (i.e., for complex types)
         if data.dtype.fields is not None and 'real' in data.dtype.fields and 'imag' in data.dtype.fields:
             # Reconstruct complex array by combining real and imaginary parts
             data = data['real'] + 1j * data['imag']
-        
+
         # Cast to the desired NumPy type (e.g., complex64, complex128, or float, or...)
         data = data.astype(daoType2NpType(self.image.md.contents.atype))
 
         return data
-    
 
-    def get_data(self, check=False, reform=True, semNb=0, timeout=0, spin=False):
+
+    # ------------------------------------------------------------------
+    # GPU SHMs
+    def is_gpu(self):
+        ''' True if the payload of this SHM lives on a GPU (daoShmCreateGpu). '''
+        return bool(self.daoShmIsGpu(ctypes.byref(self.image)))
+
+    def device_ptr(self):
+        ''' Device pointer (int) of the GPU payload in this process, or None. '''
+        return self.image.d_array or None
+
+    def begin_write(self):
+        ''' Mark the frame as being written, before launching GPU work on
+        device_ptr(); commit() clears it. Readers (get_data) then never return
+        a frame that is half written. '''
+        self.daoShmBeginWrite(ctypes.byref(self.image))
+
+    def commit(self, stream=0, sync=False):
+        ''' Publish data written on the GPU (e.g. by a kernel into device_ptr()):
+        once the work already queued on `stream` is done, cnt0 is incremented,
+        the timestamp set and the semaphores posted. `stream` is a CUDA stream
+        handle (int, or a CuPy stream); 0 is the default stream.
+        sync=False returns at once (published by a CUDA callback); sync=True
+        waits for the stream and publishes directly, ~10-15 us sooner. '''
+        handle = getattr(stream, "ptr", stream) or None
+        fn = self.daoShmCommitSync if sync else self.daoShmCommit
+        if fn(ctypes.byref(self.image), ctypes.c_void_p(handle)) != self.DAO_SUCCESS:
+            raise OSError("daoShm.shm: commit failed")
+
+    def get_device_array(self):
+        ''' CuPy array viewing the GPU payload in place (no copy). Writes to it
+        are published with commit(). Requires CuPy. '''
+        import cupy
+        ptr = self.device_ptr()
+        if ptr is None:
+            raise ValueError("daoShm.shm: not a GPU SHM, or its GPU is not accessible here")
+        md = self.image.md.contents
+        shape = tuple(int(n) for n in md.size[:md.naxis])
+        dtype = np.dtype(daoType2NpType(md.atype))
+        device = self._cupy_device(cupy, bytes(md.gpu_uuid))
+        mem = cupy.cuda.UnownedMemory(ptr, int(md.nelement) * dtype.itemsize, self, device)
+        return cupy.ndarray(shape, dtype, cupy.cuda.MemoryPointer(mem, 0))
+
+    @staticmethod
+    def _cupy_device(cupy, uuid):
+        for i in range(cupy.cuda.runtime.getDeviceCount()):
+            if bytes(cupy.cuda.runtime.getDeviceProperties(i)["uuid"]) == uuid:
+                return i
+        raise ValueError("daoShm.shm: the SHM's GPU is not visible to CuPy")
+
+    @property
+    def sem(self):
+        ''' This object's own semaphore: one no other reader waits on, taken at
+        its first wait and kept until close() (or the end of the process). '''
+        return self.daoShmClaimSem(ctypes.byref(self.image))
+
+    def sem_in_use(self, semNb):
+        ''' True if a reader (of any process) waits on semaphore semNb. '''
+        result = self.daoShmSemInUse(ctypes.byref(self.image), semNb)
+        if result < 0:
+            raise ValueError("daoShm.shm: no semaphore %d" % (semNb,))
+        return bool(result)
+
+    def sem_users(self):
+        ''' The semaphores readers wait on: {semNb: [PIDs]}. The PIDs are found on
+        Linux, for the processes this user may inspect ([]: taken, PID unknown).
+        A reader that gave a semaphore number already taken by another is not listed. '''
+        nsem = self.image.md.contents.sem
+        users = {s: [] for s in range(nsem) if self.sem_in_use(s)}
+        if not users or not os.path.isdir('/proc/self/fdinfo'):
+            return users
+        # a reader holds semaphore s with a lock on byte 2**62 + s of the SHM file
+        # (dao.c, SEM_LOCK_BASE); /proc/<pid>/fdinfo/<fd> lists its open files' locks
+        st = os.fstat(self.image.shmfd)
+        dev = '%02x:%02x:%d' % (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+        base = 1 << 62
+        for pid in os.listdir('/proc'):
+            if not pid.isdigit():
+                continue
+            try:
+                fds = os.listdir('/proc/%s/fdinfo' % pid)
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    with open('/proc/%s/fdinfo/%s' % (pid, fd)) as f:
+                        for line in f:
+                            if line.startswith('lock:') and 'OFDLCK' in line and ' ' + dev + ' ' in line:
+                                s = int(line.split()[-2]) - base
+                                if s in users and int(pid) not in users[s]:
+                                    users[s].append(int(pid))
+                except (OSError, ValueError):
+                    continue
+        return users
+
+    def _wait_sem(self, semNb, timeout):
+        ''' Waits for the next post of semaphore semNb (None: this object's own).
+        Returns False on timeout. '''
+        if semNb is None:
+            semNb = -1                               # DAO_SEM_AUTO
+        try:
+            if timeout == 0:
+                # On Windows, daoShmWaitSem returns DAO_TIMEOUT (=-1) after a short
+                # internal timeout so that Python regains control and can process
+                # KeyboardInterrupt. We loop here in Python so Ctrl+C works correctly.
+                result = self.DAO_TIMEOUT
+                while result == self.DAO_TIMEOUT:
+                    result = self.daoShmWaitSem(ctypes.byref(self.image), semNb)
+            else:
+                ts = make_timespec_from_now(timeout)
+                result = self.daoShmWaitSemTimeout(ctypes.byref(self.image), semNb, ctypes.byref(ts))
+                if result == self.DAO_TIMEOUT:
+                    log.error("Timeout waiting for semaphore")
+                    return False
+        except BaseException:
+            # interrupted (Ctrl+C...): give the semaphore back now. The traceback keeps
+            # this object alive (IPython keeps the last one), so it would otherwise stay
+            # taken; a next wait takes one again.
+            self.daoShmReleaseSem(ctypes.byref(self.image))
+            raise
+        if result != self.DAO_SUCCESS:
+            raise RuntimeError("daoShm.shm: cannot wait on a semaphore of %s (see the error above)"
+                               % (self.image.md.contents.name.decode(errors='replace'),))
+        return True
+
+    def get_data(self, check=False, reform=True, semNb=None, timeout=0, spin=False, x=None, y=None):
         ''' --------------------------------------------------------------
         Reads and returns the newest data segment of the SHM file
 
         Parameters:
         ----------
         - check: integer (last index) if not False, waits image update
+        - semNb: the semaphore to wait on; None (default): this object's own,
+                 one no other reader waits on (see sem)
         - reform: boolean, if True, reshapes the array in a 2-3D format
+        - x, y: optional slice objects to extract only a sub-region of the
+                image (e.g. x=slice(5,10), y=slice(10,15) for a 5x5 crop).
+                The view onto shared memory is zero-copy regardless of
+                image size, so slicing it before the final dtype cast
+                means only the requested sub-region is actually copied.
         -------------------------------------------------------------- '''
         if check == True:
             if spin == True:
-                result = self.daoShmWaitForCounter(ctypes.byref(self.image))
-            else:
-                if timeout == 0:
-                    # On Windows, daoShmWaitForSemaphore returns DAO_TIMEOUT
-                    # (=-1) after a short internal timeout so that Python
-                    # regains control and can process KeyboardInterrupt.
-                    # We loop here in Python so Ctrl+C works correctly.
-                    result = -1
-                    while result == -1:
-                        result = self.daoShmWaitForSemaphore(ctypes.byref(self.image), semNb)
-                else:
-                    ts = make_timespec_from_now(timeout)
-                    result = self.daoShmWaitForSemaphoreTimeout(ctypes.byref(self.image), semNb, ctypes.byref(ts))
-                    if result != 0:
-                        log.error("Timeout waiting for semaphore")
-                        return None
+                result = self.daoShmWaitCounter(ctypes.byref(self.image))
+            elif not self._wait_sem(semNb, timeout):
+                return None
 
         arrayPtr = ctypes.c_void_p(None)
         seg_idx = ctypes.c_uint32(0)
         seg_cnt0 = ctypes.c_uint64(0)
         
-        result = self.daoShmGetNewestSegment(ctypes.byref(self.image), ctypes.byref(arrayPtr),\
+        result = self.daoShmGetData(ctypes.byref(self.image), ctypes.byref(arrayPtr),\
                                            ctypes.byref(seg_idx), ctypes.byref(seg_cnt0))
         
         # Cast our void pointer to the desired type
         arrayPtr = ctypes.cast(arrayPtr.value,\
                                ctypes.POINTER(daoType2CtypesType(self.image.md.contents.atype)))
 
-        # Get the array size
-        arraySize = np.ctypeslib.as_array(ctypes.cast(self.image.md.contents.size,\
-                                                      ctypes.POINTER(ctypes.c_uint32)), shape=(3,))
+        data = np.ctypeslib.as_array(arrayPtr, shape=self._frame_shape())
 
-        #data=np.ctypeslib.as_array(arrayPtr, shape=(self.image.md.contents.nelement,)).astype(daoType2NpType(self.image.md.contents.atype))
-        if arraySize[2] == 0:
-            if arraySize[1] == 0:
-                data=np.ctypeslib.as_array(arrayPtr, shape=(arraySize[0],))#.astype(daoType2NpType(self.image.md.contents.atype))
+        # Apply the requested ROI to the zero-copy view *before* the
+        # complex-reconstruction/cast below, so only the sub-region ends up
+        # being copied out of shared memory instead of the whole frame.
+        if x is not None or y is not None:
+            ySlice = y if y is not None else slice(None)
+            xSlice = x if x is not None else slice(None)
+            if data.ndim == 1:
+                data = data[xSlice]
             else:
-                data=np.ctypeslib.as_array(arrayPtr, shape=(arraySize[0], arraySize[1]))#.astype(daoType2NpType(self.image.md.contents.atype))
-        else:
-            data=np.ctypeslib.as_array(arrayPtr, shape=(arraySize[0], arraySize[1], arraySize[2]))#.astype(daoType2NpType(self.image.md.contents.atype))
+                data = data[ySlice, xSlice]
 
         # Check if the dtype is structured (i.e., for complex types)
         if data.dtype.fields is not None and 'real' in data.dtype.fields and 'imag' in data.dtype.fields:
             # Reconstruct complex array by combining real and imaginary parts
             data = data['real'] + 1j * data['imag']
-        
+
         # Cast to the desired NumPy type (e.g., complex64, complex128, or float, or...)
         data = data.astype(daoType2NpType(self.image.md.contents.atype))
 
@@ -733,7 +1021,7 @@ class shm:
 
 
 
-    def get_history(self, num_items=1, check=False, semNb=0, timeout=0, spin=False, buffer=False):
+    def get_history(self, num_items=1, check=False, semNb=None, timeout=0, spin=False, buffer=False, x=None, y=None):
         ''' --------------------------------------------------------------
         Reads and returns the last N segments written to the SHM
 
@@ -741,11 +1029,16 @@ class shm:
         ----------
         - num_items: Number of items to return
         - check:  if True, waits for the next semaphore post before reading history
-        - semNb:  semaphore number to wait on (used when check=True or buffer=True)
+        - semNb:  semaphore number to wait on (used when check=True or buffer=True);
+                  None (default): this object's own, one no other reader waits on
         - timeout: seconds to wait for semaphore (0 = wait indefinitely)
         - spin:   if True, use counter-based wait instead of semaphore
         - buffer: if True, waits for num_items new writes since last call before
                   returning the array (implies semaphore waiting per write)
+        - x, y: optional slice objects to crop each returned frame to a
+                sub-region (e.g. x=slice(5,10), y=slice(10,15) for a 5x5
+                crop). Same convention as get_data - only the requested
+                sub-region is copied out of shared memory per history entry.
         -------------------------------------------------------------- '''
 
         # First, check the requested number of items is valid
@@ -761,19 +1054,9 @@ class shm:
         def _wait_one():
             """Wait for a single new semaphore post. Returns False on timeout."""
             if spin:
-                self.daoShmWaitForCounter(ctypes.byref(self.image))
-            else:
-                if timeout == 0:
-                    result = -1
-                    while result == -1:
-                        result = self.daoShmWaitForSemaphore(ctypes.byref(self.image), semNb)
-                else:
-                    ts = make_timespec_from_now(timeout)
-                    result = self.daoShmWaitForSemaphoreTimeout(ctypes.byref(self.image), semNb, ctypes.byref(ts))
-                    if result != 0:
-                        log.error("Timeout waiting for semaphore")
-                        return False
-            return True
+                self.daoShmWaitCounter(ctypes.byref(self.image))
+                return True
+            return self._wait_sem(semNb, timeout)
 
         if buffer:
             # Accumulate num_items new writes before reading
@@ -786,16 +1069,20 @@ class shm:
                 return None
 
         # Now determine the size of array to reserve
-        arraySize = np.ctypeslib.as_array(ctypes.cast(self.image.md.contents.size,\
-                                                      ctypes.POINTER(ctypes.c_uint32)), shape=(3,))
-        
-        if arraySize[2] == 0:
-            if arraySize[1] == 0:
-                result_shape = (num_items, arraySize[0],)
-            else:
-                result_shape = (num_items, arraySize[0], arraySize[1],)
+        frame_shape = self._frame_shape()
+
+        # Compute the cropped per-frame shape (if x/y were requested) so the
+        # preallocated history buffer, and thus every per-frame copy below,
+        # only ever holds the requested sub-region instead of full frames.
+        ySlice = y if y is not None else slice(None)
+        xSlice = x if x is not None else slice(None)
+        if len(frame_shape) == 1:
+            cropped_frame_shape = (len(range(*xSlice.indices(int(frame_shape[0])))),)
         else:
-            result_shape = (num_items, arraySize[0], arraySize[1], arraySize[2])
+            cropped_frame_shape = (len(range(*ySlice.indices(int(frame_shape[0])))),
+                                    len(range(*xSlice.indices(int(frame_shape[1]))))) + tuple(frame_shape[2:])
+
+        result_shape = (num_items,) + cropped_frame_shape
 
         history_data = np.empty(result_shape, dtype=daoType2NpType(self.image.md.contents.atype))
 
@@ -809,10 +1096,16 @@ class shm:
             current_idx = (idx_base + idx_offset) % fifo_size
 
             arrayPtr = ctypes.c_void_p(None)
-            self.daoShmGetArbitrarySegment(ctypes.byref(self.image), ctypes.byref(arrayPtr), ctypes.c_uint32(current_idx))
+            self.daoShmGetDataAt(ctypes.byref(self.image), ctypes.byref(arrayPtr), ctypes.c_uint32(current_idx))
             arrayPtr = ctypes.cast(arrayPtr.value, ctypes.POINTER(element_ctype))
-            
-            current_data = np.ctypeslib.as_array(arrayPtr, shape=result_shape[1:])
+
+            current_data = np.ctypeslib.as_array(arrayPtr, shape=frame_shape)
+
+            if x is not None or y is not None:
+                if len(frame_shape) == 1:
+                    current_data = current_data[xSlice]
+                else:
+                    current_data = current_data[ySlice, xSlice]
 
             if current_data.dtype.fields is not None \
                     and 'real' in current_data.dtype.fields \
@@ -845,7 +1138,7 @@ class shm:
             seg_idx = ctypes.c_uint32(0)
             seg_cnt0 = ctypes.c_uint64(0)
 
-            self.daoShmGetNewestSegment(ctypes.byref(self.image),\
+            self.daoShmGetData(ctypes.byref(self.image),\
                                         ctypes.byref(seg_ptr),\
                                         ctypes.byref(seg_idx),
                                         ctypes.byref(seg_cnt0))
@@ -905,7 +1198,7 @@ class shm:
         -------------------------------------------------------------- '''
         tail_index = ctypes.c_uint32()
         tail_timestamp = ctypes.c_uint64()
-        result = self.daoShmResetTail(
+        result = self.daoShmResetReadTail(
             ctypes.byref(self.image),
             ctypes.byref(tail_index),
             ctypes.byref(tail_timestamp)
@@ -963,8 +1256,10 @@ class shm:
         Close the SHM file.
 
         -------------------------------------------------------------- '''
-        result = self.daoShmCloseShm(ctypes.byref(self.image))
-        
+        if not self.image.md:           # not open, or already closed
+            return
+        result = self.daoShmClose(ctypes.byref(self.image))
+
     def __del__(self):
         ''' --------------------------------------------------------------
         Destructor to ensure proper resource cleanup.
@@ -972,8 +1267,8 @@ class shm:
         This method is automatically called when the object is garbage collected.
         -------------------------------------------------------------- '''
         try:
-            # Only call close if the image has been used/initialized
-            if hasattr(self, 'image') and self.image.used:
+            # an open SHM: unmapped, its file closed, its semaphore free for other readers
+            if hasattr(self, 'image') and self.image.md:
                 self.close()
         except:
             # Suppress errors during garbage collection
